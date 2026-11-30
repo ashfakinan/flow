@@ -4,12 +4,14 @@
  */
 
 import React, { useState, useEffect, useRef } from 'react';
-import { Play, Pause, Square, Timer, BarChart3, Settings, Download, ArrowLeft, Video, SwitchCamera, LogIn, LogOut, CheckCircle2, ShieldCheck, Activity } from 'lucide-react';
+import { Play, Pause, Square, Timer, BarChart3, Settings, Download, ArrowLeft, Video, SwitchCamera, LogIn, LogOut, Activity, Sun } from 'lucide-react';
 import { FaceDetector, FilesetResolver } from '@mediapipe/tasks-vision';
 import { initializeApp } from 'firebase/app';
 import { getAuth, signInWithPopup, GoogleAuthProvider, signOut, onAuthStateChanged, User } from 'firebase/auth';
-import { getFirestore, collection, doc, setDoc, getDocs, query, orderBy, onSnapshot } from 'firebase/firestore';
+import { getFirestore, collection, doc, setDoc, query, onSnapshot } from 'firebase/firestore';
 import firebaseConfig from '../firebase-applet-config.json';
+import { useWakeLock } from './hooks/useWakeLock';
+import { PWAInstallButton, OfflineIndicator } from './components/PWAInstallButton';
 
 // Initialize Firebase
 const app = initializeApp(firebaseConfig);
@@ -29,6 +31,7 @@ interface StudySession {
 
 const STORAGE_KEY = 'flow_study_tracker_sessions_v4';
 const TIMEOUT_KEY = 'flow_study_tracker_timeout';
+const WAKELOCK_KEY = 'flow_study_tracker_wakelock';
 
 const DEFAULT_SESSIONS: StudySession[] = [
   {
@@ -73,6 +76,15 @@ export default function App() {
   const [awayTimeout, setAwayTimeout] = useState<number>(10); // 5, 10, or 30 seconds
   const [facingMode, setFacingMode] = useState<'user' | 'environment'>('user');
   const [pomodoroTarget, setPomodoroTarget] = useState<number>(45); // minutes target
+  const [keepScreenAwake, setKeepScreenAwake] = useState<boolean>(() => {
+    try {
+      const saved = localStorage.getItem(WAKELOCK_KEY);
+      return saved === null ? true : saved === 'true';
+    } catch {
+      return true;
+    }
+  });
+  const { isAwakeActive } = useWakeLock(keepScreenAwake);
   const [attentionSamplesCount, setAttentionSamplesCount] = useState<number>(0);
   const [attentionHitsCount, setAttentionHitsCount] = useState<number>(0);
 
@@ -566,6 +578,7 @@ export default function App() {
     <div className="min-h-screen bg-[#0D0D0D] text-[#F5F5F5] flex justify-center selection:bg-[#FF4F00] selection:text-white font-sans antialiased">
       {/* Mobile container shell */}
       <div className="w-full max-w-md bg-[#0D0D0D] border-x border-[#262626] flex flex-col min-h-screen relative">
+        <OfflineIndicator />
         
         {/* Toast Notification Banner */}
         {toastMessage && (
@@ -585,6 +598,7 @@ export default function App() {
                 <span className="font-bold text-lg tracking-tight text-[#F5F5F5] font-mono">Flow</span>
               </div>
               <div className="flex items-center gap-2">
+                <PWAInstallButton variant="compact" />
                 {user ? (
                   <button
                     onClick={handleLogout}
@@ -1128,6 +1142,41 @@ export default function App() {
                       {sec} Seconds
                     </button>
                   ))}
+                </div>
+              </div>
+
+              <div className="bg-[#141414] border border-[#262626] p-5 rounded-[4px]">
+                <div className="flex items-center justify-between mb-2">
+                  <h3 className="text-xs font-mono uppercase tracking-widest text-[#8A8A8A]">Display &amp; App</h3>
+                  <span className={`text-[10px] font-mono flex items-center gap-1 ${isAwakeActive ? 'text-[#FF4F00]' : 'text-[#8A8A8A]'}`}>
+                    <Sun className="w-3 h-3" />
+                    {isAwakeActive ? 'Wake Lock Active' : 'Standby'}
+                  </span>
+                </div>
+                <div className="flex items-center justify-between gap-4 py-1">
+                  <div>
+                    <div className="text-sm font-medium text-[#F5F5F5]">Keep Screen Awake</div>
+                    <p className="text-xs text-[#8A8A8A]">Prevents your phone screen from sleeping while Flow is open.</p>
+                  </div>
+                  <button
+                    onClick={() => {
+                      const next = !keepScreenAwake;
+                      setKeepScreenAwake(next);
+                      localStorage.setItem(WAKELOCK_KEY, String(next));
+                      showToast(next ? 'Screen Wake Lock enabled' : 'Screen Wake Lock disabled');
+                    }}
+                    className={`px-3 py-1.5 text-xs font-mono uppercase rounded-[4px] border shrink-0 transition-colors cursor-pointer ${
+                      keepScreenAwake
+                        ? 'bg-[#FF4F00] border-[#FF4F00] text-white font-bold'
+                        : 'bg-[#0D0D0D] border-[#262626] text-[#8A8A8A]'
+                    }`}
+                  >
+                    {keepScreenAwake ? 'ON' : 'OFF'}
+                  </button>
+                </div>
+
+                <div className="mt-4 pt-4 border-t border-[#262626] empty:hidden">
+                  <PWAInstallButton variant="full" />
                 </div>
               </div>
             </div>
