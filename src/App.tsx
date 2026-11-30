@@ -5,7 +5,7 @@
 
 import React, { useState, useEffect, useRef } from 'react';
 import { Play, Pause, Square, Timer, BarChart3, Settings, Download, ArrowLeft, Video, SwitchCamera, LogIn, LogOut, Activity, Sun } from 'lucide-react';
-import { FaceDetector, FilesetResolver } from '@mediapipe/tasks-vision';
+import { FaceDetector, ObjectDetector, FilesetResolver } from '@mediapipe/tasks-vision';
 import { initializeApp } from 'firebase/app';
 import { getAuth, signInWithPopup, GoogleAuthProvider, signOut, onAuthStateChanged, User } from 'firebase/auth';
 import { getFirestore, collection, doc, setDoc, query, onSnapshot } from 'firebase/firestore';
@@ -92,6 +92,7 @@ export default function App() {
   const [cameraActive, setCameraActive] = useState(false);
   const [cameraError, setCameraError] = useState(false);
   const [aiReady, setAiReady] = useState(false);
+  const [aiError, setAiError] = useState(false);
   const [faceDetected, setFaceDetected] = useState(true);
   const [awayCountdown, setAwayCountdown] = useState<number | null>(null);
   const [returnCountdown, setReturnCountdown] = useState<number | null>(null);
@@ -100,10 +101,12 @@ export default function App() {
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const mediaStreamRef = useRef<MediaStream | null>(null);
   const faceDetectorRef = useRef<FaceDetector | null>(null);
+  const objectDetectorRef = useRef<ObjectDetector | null>(null);
+  const detectCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const detectionIntervalRef = useRef<number | null>(null);
+  const isDetectingRef = useRef<boolean>(false);
   const lastSeenAtRef = useRef<number>(Date.now());
-  const lastVideoTimeRef = useRef<number>(0);
-  const returnSecondsCountRef = useRef<number>(0);
+  const returnStartAtRef = useRef<number | null>(null);
 
   const currentScreenRef = useRef(currentScreen);
   currentScreenRef.current = currentScreen;
@@ -228,114 +231,154 @@ export default function App() {
   useEffect(() => {
     if (currentScreen === 'active') {
       lastSeenAtRef.current = Date.now();
-      returnSecondsCountRef.current = 0;
+      returnStartAtRef.current = null;
       setAwayCountdown(null);
       setReturnCountdown(null);
     }
   }, [currentScreen]);
 
-  // Camera & AI Face Detection lifecycle
+  // Camera & AI Face/Person Detection lifecycle
   const isSessionRunning = currentScreen === 'active' || currentScreen === 'paused';
 
   useEffect(() => {
-    if (isSessionRunning) {
-      startCamera();
-    } else {
-      stopCamera();
-    }
-    return () => {
-      stopCamera();
-    };
-  }, [isSessionRunning, facingMode]);
+    let cancelled = false;
 
-  const initFaceDetector = async (): Promise<FaceDetector | null> => {
-    if (faceDetectorRef.current) return faceDetectorRef.current;
-
-    const createWithSource = async (wasmBase: string, modelPath: string) => {
-      const vision = await FilesetResolver.forVisionTasks(wasmBase);
+    const bootCamera = async () => {
       try {
-        return await FaceDetector.createFromOptions(vision, {
-          baseOptions: {
-            modelAssetPath: modelPath,
-            delegate: 'GPU',
-          },
-          runningMode: 'VIDEO',
-          minDetectionConfidence: 0.45,
-        });
-      } catch {
-        return await FaceDetector.createFromOptions(vision, {
-          baseOptions: {
-            modelAssetPath: modelPath,
-            delegate: 'CPU',
-          },
-          runningMode: 'VIDEO',
-          minDetectionConfidence: 0.45,
-        });
-      }
-    };
-
-    try {
-      const detector = await createWithSource(
-        '/mediapipe/wasm',
-        '/mediapipe/models/blaze_face_short_range.tflite'
-      );
-      faceDetectorRef.current = detector;
-      setAiReady(true);
-      return detector;
-    } catch (localErr) {
-      console.warn('Local MediaPipe load failed, falling back to CDN:', localErr);
-      try {
-        const detector = await createWithSource(
-          'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@1.2.3/wasm',
-          'https://storage.googleapis.com/mediapipe-models/face_detector/blaze_face_short_range/float16/1/blaze_face_short_range.tflite'
-        );
-        faceDetectorRef.current = detector;
-        setAiReady(true);
-        return detector;
-      } catch (cdnErr) {
-        console.error('Failed to initialize FaceDetector:', cdnErr);
-        setAiReady(false);
-        return null;
-      }
-    }
-  };
-
-  const toggleFacingMode = () => {
-    const next = facingMode === 'user' ? 'environment' : 'user';
-    setFacingMode(next);
-    stopCamera();
-    setTimeout(() => {
-      startCamera();
-    }, 150);
-    showToast(`Switched to ${next === 'user' ? 'Front' : 'Back'} Camera`);
-  };
-
-  const startCamera = async () => {
-    try {
-      if (navigator.mediaDevices && navigator.mediaDevices.getUserMedia) {
+        if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+          if (!cancelled) setCameraError(true);
+          return;
+        }
         const stream = await navigator.mediaDevices.getUserMedia({
-          video: { width: { ideal: 640 }, height: { ideal: 480 }, facingMode: facingMode },
+          video: { width: { ideal: 640 }, height: { ideal: 480 }, facingMode },
           audio: false,
         });
+        if (cancelled) {
+          stream.getTracks().forEach((t) => t.stop());
+          return;
+        }
         mediaStreamRef.current = stream;
         if (videoRef.current) {
           videoRef.current.srcObject = stream;
           await videoRef.current.play().catch(() => {});
         }
+        if (cancelled) return;
         setCameraActive(true);
         setCameraError(false);
 
-        await initFaceDetector();
-        lastSeenAtRef.current = Date.now();
-        startFacePresenceLoop();
-      } else {
-        setCameraError(true);
+        const ready = await initDetectors();
+        if (cancelled) return;
+        if (ready) {
+          lastSeenAtRef.current = Date.now();
+          startPresenceLoop();
+        }
+      } catch (err) {
+        console.warn('Webcam permission denied or unavailable:', err);
+        if (!cancelled) {
+          setCameraError(true);
+          setCameraActive(false);
+        }
       }
-    } catch (err) {
-      console.warn('Webcam permission denied or unavailable:', err);
-      setCameraError(true);
-      setCameraActive(false);
+    };
+
+    if (isSessionRunning) {
+      bootCamera();
+    } else {
+      stopCamera();
     }
+
+    return () => {
+      cancelled = true;
+      stopCamera();
+    };
+  }, [isSessionRunning, facingMode]);
+
+  const initDetectors = async (): Promise<boolean> => {
+    if (faceDetectorRef.current || objectDetectorRef.current) {
+      setAiReady(true);
+      setAiError(false);
+      return true;
+    }
+
+    const loadVision = async (wasmBase: string) => {
+      return await FilesetResolver.forVisionTasks(wasmBase);
+    };
+
+    const createFaceAndObject = async (
+      wasmBase: string,
+      faceModelPath: string,
+      objectModelPath: string
+    ) => {
+      const vision = await loadVision(wasmBase);
+      const [faceRes, objRes] = await Promise.allSettled([
+        FaceDetector.createFromOptions(vision, {
+          baseOptions: {
+            modelAssetPath: faceModelPath,
+            delegate: 'CPU',
+          },
+          runningMode: 'IMAGE',
+          minDetectionConfidence: 0.35,
+        }),
+        ObjectDetector.createFromOptions(vision, {
+          baseOptions: {
+            modelAssetPath: objectModelPath,
+            delegate: 'CPU',
+          },
+          runningMode: 'IMAGE',
+          categoryAllowlist: ['person'],
+          scoreThreshold: 0.38,
+          maxResults: 3,
+        }),
+      ]);
+
+      if (faceRes.status === 'fulfilled') {
+        faceDetectorRef.current = faceRes.value;
+      }
+      if (objRes.status === 'fulfilled') {
+        objectDetectorRef.current = objRes.value;
+      }
+      return Boolean(faceDetectorRef.current || objectDetectorRef.current);
+    };
+
+    try {
+      const ok = await createFaceAndObject(
+        '/mediapipe/wasm',
+        '/mediapipe/models/blaze_face_short_range.tflite',
+        '/mediapipe/models/efficientdet_lite0.tflite'
+      );
+      if (ok) {
+        setAiReady(true);
+        setAiError(false);
+        return true;
+      }
+    } catch (localErr) {
+      console.warn('Local MediaPipe load failed, falling back to CDN:', localErr);
+    }
+
+    try {
+      const ok = await createFaceAndObject(
+        'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@1.2.3/wasm',
+        'https://storage.googleapis.com/mediapipe-models/face_detector/blaze_face_short_range/float16/1/blaze_face_short_range.tflite',
+        'https://storage.googleapis.com/mediapipe-models/object_detector/efficientdet_lite0/int8/1/efficientdet_lite0.tflite'
+      );
+      if (ok) {
+        setAiReady(true);
+        setAiError(false);
+        return true;
+      }
+    } catch (cdnErr) {
+      console.error('Failed to initialize MediaPipe detectors:', cdnErr);
+    }
+
+    setAiReady(false);
+    setAiError(true);
+    return false;
+  };
+
+  const toggleFacingMode = () => {
+    const next = facingMode === 'user' ? 'environment' : 'user';
+    setFacingMode(next);
+    showToast(`Switched to ${next === 'user' ? 'Front' : 'Back'} Camera`);
   };
 
   const stopCamera = () => {
@@ -347,26 +390,33 @@ export default function App() {
       mediaStreamRef.current.getTracks().forEach((track) => track.stop());
       mediaStreamRef.current = null;
     }
+    isDetectingRef.current = false;
     setCameraActive(false);
     setAwayCountdown(null);
     setReturnCountdown(null);
   };
 
-  const startFacePresenceLoop = () => {
+  const startPresenceLoop = () => {
     if (detectionIntervalRef.current) {
       clearInterval(detectionIntervalRef.current);
     }
+    if (!detectCanvasRef.current) {
+      detectCanvasRef.current = document.createElement('canvas');
+    }
     lastSeenAtRef.current = Date.now();
-    returnSecondsCountRef.current = 0;
+    returnStartAtRef.current = null;
 
     detectionIntervalRef.current = window.setInterval(() => {
+      if (isDetectingRef.current) return;
+
       const video = videoRef.current;
-      const detector = faceDetectorRef.current;
-      if (!video || video.readyState < 2 || video.videoWidth === 0) {
+      const faceDet = faceDetectorRef.current;
+      const objDet = objectDetectorRef.current;
+
+      if (!video || video.readyState < 2 || video.videoWidth === 0 || video.videoHeight === 0) {
         return;
       }
-      if (!detector) {
-        lastSeenAtRef.current = Date.now();
+      if (!faceDet && !objDet) {
         return;
       }
 
@@ -375,13 +425,62 @@ export default function App() {
         return;
       }
 
+      isDetectingRef.current = true;
       try {
-        const nowMs = performance.now();
-        const timestamp = nowMs > lastVideoTimeRef.current ? nowMs : lastVideoTimeRef.current + 1;
-        lastVideoTimeRef.current = timestamp;
+        const canvas = detectCanvasRef.current!;
+        const targetW = 320;
+        const targetH = Math.max(180, Math.round((targetW * video.videoHeight) / video.videoWidth));
+        if (canvas.width !== targetW || canvas.height !== targetH) {
+          canvas.width = targetW;
+          canvas.height = targetH;
+        }
+        const ctx = canvas.getContext('2d', { willReadFrequently: true });
+        if (!ctx) return;
 
-        const result = detector.detectForVideo(video, timestamp);
-        const isPersonPresent = Boolean(result.detections && result.detections.length > 0);
+        ctx.drawImage(video, 0, 0, targetW, targetH);
+
+        // Quick darkness check (e.g., camera physically covered)
+        const sample = ctx.getImageData(0, 0, targetW, targetH).data;
+        let lumaSum = 0;
+        let sampleCount = 0;
+        for (let i = 0; i < sample.length; i += 64) {
+          lumaSum += sample[i] + sample[i + 1] + sample[i + 2];
+          sampleCount += 3;
+        }
+        const avgBrightness = sampleCount > 0 ? lumaSum / sampleCount : 255;
+
+        let isPersonPresent = false;
+        if (avgBrightness >= 8) {
+          let faceFound = false;
+          if (faceDet) {
+            try {
+              const faceResult = faceDet.detect(canvas);
+              faceFound = Boolean(faceResult.detections && faceResult.detections.length > 0);
+            } catch {
+              faceFound = false;
+            }
+          }
+
+          let personFound = false;
+          if (!faceFound && objDet) {
+            try {
+              const objResult = objDet.detect(canvas);
+              personFound = Boolean(
+                objResult.detections &&
+                  objResult.detections.some((d) =>
+                    d.categories?.some(
+                      (c) => c.categoryName === 'person' && (c.score ?? 0) >= 0.38
+                    )
+                  )
+              );
+            } catch {
+              personFound = false;
+            }
+          }
+
+          isPersonPresent = faceFound || personFound;
+        }
+
         setFaceDetected(isPersonPresent);
 
         if (screen === 'active') {
@@ -403,13 +502,16 @@ export default function App() {
         } else if (screen === 'paused') {
           if (pauseReasonRef.current === 'auto') {
             if (isPersonPresent) {
-              returnSecondsCountRef.current += 1;
-              const remainingReturnSec = Math.max(0, 5 - returnSecondsCountRef.current);
+              if (returnStartAtRef.current === null) {
+                returnStartAtRef.current = Date.now();
+              }
+              const elapsedReturnMs = Date.now() - returnStartAtRef.current;
+              const remainingReturnSec = Math.max(0, Math.ceil((5000 - elapsedReturnMs) / 1000));
               setReturnCountdown(remainingReturnSec);
 
               // Must stay in camera for 5 consecutive seconds to resume
-              if (returnSecondsCountRef.current >= 5) {
-                returnSecondsCountRef.current = 0;
+              if (elapsedReturnMs >= 5000) {
+                returnStartAtRef.current = null;
                 setReturnCountdown(null);
                 lastSeenAtRef.current = Date.now();
                 setAwayCountdown(null);
@@ -417,21 +519,23 @@ export default function App() {
                 showToast('AI Sensor: 5s presence confirmed. Resumed.');
               }
             } else {
-              returnSecondsCountRef.current = 0;
+              returnStartAtRef.current = null;
               setReturnCountdown(null);
             }
           }
         }
       } catch (err) {
-        console.warn('Face detection frame skipped:', err);
+        console.warn('Presence check skipped:', err);
+      } finally {
+        isDetectingRef.current = false;
       }
-    }, 1000);
+    }, 800);
   };
 
   const handleAutoPause = () => {
     setPauseReason('auto');
     setAwayCountdown(null);
-    returnSecondsCountRef.current = 0;
+    returnStartAtRef.current = null;
     setReturnCountdown(null);
     setPauseCount((prev) => prev + 1);
     setCurrentScreen('paused');
@@ -451,6 +555,7 @@ export default function App() {
     setAttentionSamplesCount(0);
     setAttentionHitsCount(0);
     lastSeenAtRef.current = Date.now();
+    returnStartAtRef.current = null;
     setCurrentScreen('active');
   };
 
@@ -459,11 +564,12 @@ export default function App() {
       setPauseReason('manual');
       setAwayCountdown(null);
       setReturnCountdown(null);
+      returnStartAtRef.current = null;
       setPauseCount((prev) => prev + 1);
       setCurrentScreen('paused');
     } else if (currentScreen === 'paused') {
       lastSeenAtRef.current = Date.now();
-      returnSecondsCountRef.current = 0;
+      returnStartAtRef.current = null;
       setAwayCountdown(null);
       setReturnCountdown(null);
       setCurrentScreen('active');
@@ -576,8 +682,8 @@ export default function App() {
 
   return (
     <div className="min-h-screen bg-[#0D0D0D] text-[#F5F5F5] flex justify-center selection:bg-[#FF4F00] selection:text-white font-sans antialiased">
-      {/* Mobile container shell */}
-      <div className="w-full max-w-md bg-[#0D0D0D] border-x border-[#262626] flex flex-col min-h-screen relative">
+      {/* Responsive Portrait + Landscape container shell */}
+      <div className="w-full max-w-md landscape:max-w-4xl bg-[#0D0D0D] border-x border-[#262626] flex flex-col min-h-screen relative">
         <OfflineIndicator />
         
         {/* Toast Notification Banner */}
@@ -591,8 +697,8 @@ export default function App() {
              SCREEN 1: HOME SCREEN
         ========================================================== */}
         {currentScreen === 'home' && (
-          <div className="flex-1 flex flex-col justify-between p-6">
-            <header className="flex items-center justify-between h-12 border-b border-[#262626] pb-3 mb-4">
+          <div className="flex-1 flex flex-col justify-between p-6 landscape:p-4">
+            <header className="flex items-center justify-between h-12 landscape:h-10 border-b border-[#262626] pb-3 landscape:pb-2 mb-4 landscape:mb-3">
               <div className="flex items-center gap-2">
                 <div className="w-2.5 h-2.5 bg-[#FF4F00]"></div>
                 <span className="font-bold text-lg tracking-tight text-[#F5F5F5] font-mono">Flow</span>
@@ -628,47 +734,59 @@ export default function App() {
               </div>
             </header>
 
-            <div className="space-y-6 my-auto">
-              <div>
-                <div className="flex items-center justify-between mb-2">
-                  <p className="text-[11px] font-mono uppercase tracking-widest text-[#8A8A8A]">New Session</p>
-                  {/* Feature 3: Adaptive Pomodoro target selector */}
-                  <div className="flex items-center gap-1">
-                    <span className="text-[10px] font-mono text-[#525252]">Goal:</span>
-                    {[25, 45, 60].map((mins) => (
-                      <button
-                        key={mins}
-                        onClick={() => setPomodoroTarget(mins)}
-                        className={`text-[10px] font-mono px-1.5 py-0.5 rounded-[2px] border transition-colors ${
-                          pomodoroTarget === mins
-                            ? 'bg-[#FF4F00] border-[#FF4F00] text-white font-bold'
-                            : 'bg-[#141414] border-[#262626] text-[#8A8A8A]'
-                        }`}
-                      >
-                        {mins}m
-                      </button>
-                    ))}
+            <div className="my-auto landscape:grid landscape:grid-cols-2 landscape:gap-6 landscape:items-start space-y-6 landscape:space-y-0">
+              <div className="space-y-4">
+                <div>
+                  <div className="flex items-center justify-between mb-2">
+                    <p className="text-[11px] font-mono uppercase tracking-widest text-[#8A8A8A]">New Session</p>
+                    {/* Feature 3: Adaptive Pomodoro target selector */}
+                    <div className="flex items-center gap-1">
+                      <span className="text-[10px] font-mono text-[#525252]">Goal:</span>
+                      {[25, 45, 60].map((mins) => (
+                        <button
+                          key={mins}
+                          onClick={() => setPomodoroTarget(mins)}
+                          className={`text-[10px] font-mono px-1.5 py-0.5 rounded-[2px] border transition-colors ${
+                            pomodoroTarget === mins
+                              ? 'bg-[#FF4F00] border-[#FF4F00] text-white font-bold'
+                              : 'bg-[#141414] border-[#262626] text-[#8A8A8A]'
+                          }`}
+                        >
+                          {mins}m
+                        </button>
+                      ))}
+                    </div>
                   </div>
+
+                  <h1 className="text-2xl landscape:text-xl font-bold tracking-tight text-[#F5F5F5] mb-4 landscape:mb-3">
+                    Define your objective.
+                  </h1>
+
+                  <label htmlFor="session-input" className="block text-xs font-medium text-[#8A8A8A] uppercase tracking-wider mb-2">
+                    Name your session
+                  </label>
+                  <input
+                    id="session-input"
+                    type="text"
+                    value={sessionName}
+                    onChange={(e) => setSessionName(e.target.value)}
+                    onKeyDown={(e) => e.key === 'Enter' && handleStartSession()}
+                    placeholder="e.g. Physics — Chapter 3"
+                    maxLength={50}
+                    className="w-full bg-[#141414] border border-[#262626] focus:border-[#FF4F00] focus:outline-none text-[#F5F5F5] px-4 py-3.5 landscape:py-2.5 text-sm rounded-[4px] transition-colors"
+                    autoFocus
+                  />
                 </div>
 
-                <h1 className="text-2xl font-bold tracking-tight text-[#F5F5F5] mb-6">
-                  Define your objective.
-                </h1>
-
-                <label htmlFor="session-input" className="block text-xs font-medium text-[#8A8A8A] uppercase tracking-wider mb-2">
-                  Name your session
-                </label>
-                <input
-                  id="session-input"
-                  type="text"
-                  value={sessionName}
-                  onChange={(e) => setSessionName(e.target.value)}
-                  onKeyDown={(e) => e.key === 'Enter' && handleStartSession()}
-                  placeholder="e.g. Physics — Chapter 3"
-                  maxLength={50}
-                  className="w-full bg-[#141414] border border-[#262626] focus:border-[#FF4F00] focus:outline-none text-[#F5F5F5] px-4 py-3.5 text-sm rounded-[4px] transition-colors"
-                  autoFocus
-                />
+                <div className="hidden landscape:block pt-1">
+                  <button
+                    onClick={handleStartSession}
+                    className="w-full bg-[#FF4F00] hover:bg-[#E04600] active:scale-[0.99] text-white font-bold text-sm tracking-widest uppercase py-3.5 rounded-[4px] flex items-center justify-center gap-2 transition-colors cursor-pointer"
+                  >
+                    <Play className="w-4 h-4 fill-current" />
+                    <span>START</span>
+                  </button>
+                </div>
               </div>
 
               {/* Quick presets */}
@@ -701,7 +819,7 @@ export default function App() {
               </div>
             </div>
 
-            <div className="pt-8 pb-4">
+            <div className="pt-8 pb-4 landscape:hidden">
               <button
                 onClick={handleStartSession}
                 className="w-full bg-[#FF4F00] hover:bg-[#E04600] active:scale-[0.99] text-white font-bold text-sm tracking-widest uppercase py-4 rounded-[4px] flex items-center justify-center gap-2 transition-colors cursor-pointer"
@@ -717,9 +835,9 @@ export default function App() {
              SCREEN 2 & 3: ACTIVE TIMER & AUTO-PAUSED SCREEN
         ========================================================== */}
         {(currentScreen === 'active' || currentScreen === 'paused') && (
-          <div className="flex-1 flex flex-col justify-between p-6 relative">
-            <header className="flex items-center justify-between h-12 border-b border-[#262626] pb-3">
-              <div className="text-xs text-[#8A8A8A] font-mono truncate max-w-[180px]">
+          <div className="flex-1 flex flex-col justify-between p-6 landscape:p-4 relative">
+            <header className="flex items-center justify-between h-12 landscape:h-10 border-b border-[#262626] pb-3 landscape:pb-2">
+              <div className="text-xs text-[#8A8A8A] font-mono truncate max-w-[180px] landscape:max-w-[320px]">
                 {sessionName || 'Untitled Session'}
               </div>
               <div className="flex items-center gap-2">
@@ -740,93 +858,97 @@ export default function App() {
               </div>
             </header>
 
-            <div className="flex flex-col items-center justify-center my-auto">
-              <div
-                className={`font-mono text-6xl sm:text-7xl font-bold tracking-tighter tabular-nums mb-3 transition-opacity ${
-                  currentScreen === 'paused' ? 'text-[#525252] opacity-50' : 'text-[#F5F5F5]'
-                }`}
-              >
-                {formatHHMMSS(elapsedSeconds)}
+            <div className="flex-1 flex flex-col justify-between landscape:flex-row landscape:items-center landscape:gap-8 landscape:pr-36">
+              <div className="flex flex-col items-center justify-center my-auto landscape:items-start">
+                <div
+                  className={`font-mono text-6xl sm:text-7xl landscape:text-6xl font-bold tracking-tighter tabular-nums mb-3 landscape:mb-2 transition-opacity ${
+                    currentScreen === 'paused' ? 'text-[#525252] opacity-50' : 'text-[#F5F5F5]'
+                  }`}
+                >
+                  {formatHHMMSS(elapsedSeconds)}
+                </div>
+
+                {currentScreen === 'active' ? (
+                  <div className="flex flex-col items-center landscape:items-start gap-1">
+                    <p className="text-xs text-[#8A8A8A] font-mono tracking-wider">
+                      {aiError
+                        ? 'AI Sensor Unavailable · Manual mode'
+                        : !aiReady
+                        ? 'Initializing AI Presence Sensor...'
+                        : awayCountdown !== null
+                        ? `No person detected · Pausing in ${awayCountdown}s`
+                        : faceDetected
+                        ? 'Studying Detected · Monitoring Active'
+                        : 'Scanning for presence...'}
+                    </p>
+                    {/* Feature 2: Gaze & Attention Score Indicator */}
+                    <div className="flex items-center gap-2 text-[11px] font-mono text-[#F5F5F5] bg-[#141414] px-2.5 py-1 border border-[#262626] rounded-[4px] mt-1">
+                      <Activity className="w-3.5 h-3.5 text-[#FF4F00]" />
+                      <span>Attention: {Math.min(100, Math.max(50, liveAttention))}%</span>
+                    </div>
+                  </div>
+                ) : (
+                  <p className="text-xs font-mono text-[#FF4F00] font-medium tracking-wider">
+                    {pauseReason === 'auto'
+                      ? returnCountdown !== null
+                        ? `Stay in camera: Resuming in ${returnCountdown}s...`
+                        : 'Step in front of camera for 5s to resume'
+                      : 'Paused manually'}
+                  </p>
+                )}
               </div>
 
               {currentScreen === 'active' ? (
-                <div className="flex flex-col items-center gap-1">
-                  <p className="text-xs text-[#8A8A8A] font-mono tracking-wider">
-                    {!aiReady
-                      ? 'Initializing AI Presence Sensor...'
-                      : awayCountdown !== null
-                      ? `No person detected · Pausing in ${awayCountdown}s`
-                      : faceDetected
-                      ? 'AI Presence Monitoring Active'
-                      : 'Scanning for presence...'}
-                  </p>
-                  {/* Feature 2: Gaze & Attention Score Indicator */}
-                  <div className="flex items-center gap-2 text-[11px] font-mono text-[#F5F5F5] bg-[#141414] px-2.5 py-1 border border-[#262626] rounded-[4px] mt-1">
-                    <Activity className="w-3.5 h-3.5 text-[#FF4F00]" />
-                    <span>Attention: {Math.min(100, Math.max(50, liveAttention))}%</span>
+                <div className="space-y-3 pb-8 landscape:pb-0 landscape:w-64 shrink-0">
+                  <div className="grid grid-cols-2 gap-3">
+                    <button
+                      onClick={handlePauseToggle}
+                      className="bg-[#141414] hover:bg-[#1C1C1C] border border-[#262626] text-[#F5F5F5] font-medium text-xs tracking-wider uppercase py-3.5 rounded-[4px] flex items-center justify-center gap-2 transition-colors"
+                    >
+                      <Pause className="w-3.5 h-3.5" />
+                      <span>Pause</span>
+                    </button>
+                    <button
+                      onClick={handleStopSession}
+                      className="bg-[#141414] hover:bg-[#1C1C1C] border border-[#3A2222] hover:border-[#FF4F00] text-[#F5F5F5] font-medium text-xs tracking-wider uppercase py-3.5 rounded-[4px] flex items-center justify-center gap-2 transition-colors"
+                    >
+                      <Square className="w-3.5 h-3.5 text-[#FF4F00]" />
+                      <span>Stop</span>
+                    </button>
+                  </div>
+
+                  <div className="text-center pt-2 landscape:pt-1">
+                    <button
+                      onClick={handleAutoPause}
+                      className="text-[11px] text-[#525252] hover:text-[#8A8A8A] underline underline-offset-4 transition-colors"
+                    >
+                      Simulate AI Desk Departure ({awayTimeout}s timeout)
+                    </button>
                   </div>
                 </div>
               ) : (
-                <p className="text-xs font-mono text-[#FF4F00] font-medium tracking-wider">
-                  {pauseReason === 'auto'
-                    ? returnCountdown !== null
-                      ? `Stay in camera: Resuming in ${returnCountdown}s...`
-                      : 'Step in front of camera for 5s to resume'
-                    : 'Paused manually'}
-                </p>
-              )}
-            </div>
-
-            {currentScreen === 'active' ? (
-              <div className="space-y-3 pb-8">
-                <div className="grid grid-cols-2 gap-3">
+                <div className="space-y-3 pb-8 landscape:pb-0 landscape:w-64 shrink-0">
                   <button
                     onClick={handlePauseToggle}
-                    className="bg-[#141414] hover:bg-[#1C1C1C] border border-[#262626] text-[#F5F5F5] font-medium text-xs tracking-wider uppercase py-3.5 rounded-[4px] flex items-center justify-center gap-2 transition-colors"
+                    className="w-full bg-[#FF4F00] hover:bg-[#E04600] active:scale-[0.99] text-white font-bold text-sm tracking-widest uppercase py-4 rounded-[4px] flex items-center justify-center gap-2 transition-colors cursor-pointer"
                   >
-                    <Pause className="w-3.5 h-3.5" />
-                    <span>Pause</span>
+                    <Play className="w-4 h-4 fill-current" />
+                    <span>RESUME SESSION</span>
                   </button>
                   <button
                     onClick={handleStopSession}
-                    className="bg-[#141414] hover:bg-[#1C1C1C] border border-[#3A2222] hover:border-[#FF4F00] text-[#F5F5F5] font-medium text-xs tracking-wider uppercase py-3.5 rounded-[4px] flex items-center justify-center gap-2 transition-colors"
+                    className="w-full bg-[#141414] hover:bg-[#1C1C1C] border border-[#3A2222] text-[#F5F5F5] font-medium text-xs tracking-wider uppercase py-3.5 rounded-[4px] flex items-center justify-center gap-2 transition-colors"
                   >
                     <Square className="w-3.5 h-3.5 text-[#FF4F00]" />
-                    <span>Stop</span>
+                    <span>Stop Session</span>
                   </button>
                 </div>
-
-                <div className="text-center pt-2">
-                  <button
-                    onClick={handleAutoPause}
-                    className="text-[11px] text-[#525252] hover:text-[#8A8A8A] underline underline-offset-4 transition-colors"
-                  >
-                    Simulate AI Desk Departure ({awayTimeout}s timeout)
-                  </button>
-                </div>
-              </div>
-            ) : (
-              <div className="space-y-3 pb-8">
-                <button
-                  onClick={handlePauseToggle}
-                  className="w-full bg-[#FF4F00] hover:bg-[#E04600] active:scale-[0.99] text-white font-bold text-sm tracking-widest uppercase py-4 rounded-[4px] flex items-center justify-center gap-2 transition-colors cursor-pointer"
-                >
-                  <Play className="w-4 h-4 fill-current" />
-                  <span>RESUME SESSION</span>
-                </button>
-                <button
-                  onClick={handleStopSession}
-                  className="w-full bg-[#141414] hover:bg-[#1C1C1C] border border-[#3A2222] text-[#F5F5F5] font-medium text-xs tracking-wider uppercase py-3.5 rounded-[4px] flex items-center justify-center gap-2 transition-colors"
-                >
-                  <Square className="w-3.5 h-3.5 text-[#FF4F00]" />
-                  <span>Stop Session</span>
-                </button>
-              </div>
-            )}
+              )}
+            </div>
 
             {/* Live Camera Feed Preview (Bottom-Right Corner) */}
             <div
-              className={`absolute bottom-6 right-6 w-28 h-20 bg-[#141414] rounded-[4px] overflow-hidden flex flex-col justify-between z-20 transition-opacity ${
+              className={`absolute bottom-6 right-6 landscape:bottom-4 landscape:right-4 w-28 h-20 landscape:w-32 landscape:h-24 bg-[#141414] rounded-[4px] overflow-hidden flex flex-col justify-between z-20 transition-opacity ${
                 currentScreen === 'paused'
                   ? 'border border-[#262626] opacity-80'
                   : faceDetected
@@ -876,23 +998,23 @@ export default function App() {
              SCREEN 4: SESSION END SCREEN
         ========================================================== */}
         {currentScreen === 'end' && (
-          <div className="flex-1 flex flex-col justify-between p-6">
-            <header className="flex items-center justify-between h-12 border-b border-[#262626] pb-3 mb-4">
+          <div className="flex-1 flex flex-col justify-between p-6 landscape:p-4">
+            <header className="flex items-center justify-between h-12 landscape:h-10 border-b border-[#262626] pb-3 landscape:pb-2 mb-4 landscape:mb-3">
               <div className="flex items-center gap-2">
                 <div className="w-2.5 h-2.5 bg-[#FF4F00]"></div>
                 <span className="font-bold text-lg tracking-tight text-[#F5F5F5] font-mono">Flow</span>
               </div>
             </header>
 
-            <div className="space-y-6 my-auto">
+            <div className="my-auto landscape:grid landscape:grid-cols-2 landscape:gap-6 landscape:items-center space-y-6 landscape:space-y-0">
               <div>
                 <p className="text-[11px] font-mono uppercase tracking-widest text-[#8A8A8A] mb-1">Session Complete</p>
-                <h1 className="text-2xl font-bold tracking-tight text-[#F5F5F5] mb-6">
+                <h1 className="text-2xl landscape:text-xl font-bold tracking-tight text-[#F5F5F5] mb-6 landscape:mb-3">
                   Good work.
                 </h1>
 
                 {/* Summary Card */}
-                <div className="bg-[#141414] border border-[#262626] p-5 rounded-[4px] space-y-4">
+                <div className="bg-[#141414] border border-[#262626] p-5 landscape:p-4 rounded-[4px] space-y-4 landscape:space-y-3">
                   <div className="border-b border-[#262626] pb-3">
                     <span className="block text-[10px] font-mono uppercase tracking-wider text-[#8A8A8A] mb-1">Session Title</span>
                     <p className="text-base font-semibold text-[#F5F5F5] truncate">
@@ -969,28 +1091,28 @@ export default function App() {
                   </div>
                 </div>
               </div>
-            </div>
 
-            <div className="space-y-3 pt-6 pb-2">
-              <button
-                onClick={() => handleExportCSV(lastCompletedSession || undefined)}
-                className="w-full bg-[#141414] hover:bg-[#1C1C1C] border border-[#262626] text-[#F5F5F5] font-medium text-xs tracking-wider uppercase py-3.5 rounded-[4px] flex items-center justify-center gap-2 transition-colors"
-              >
-                <Download className="w-4 h-4 text-[#FF4F00]" />
-                <span>Export CSV</span>
-              </button>
-              <button
-                onClick={() => {
-                  setSessionName('');
-                  setElapsedSeconds(0);
-                  setBreakDurationSeconds(0);
-                  setPauseCount(0);
-                  setCurrentScreen('home');
-                }}
-                className="w-full bg-[#FF4F00] hover:bg-[#E04600] active:scale-[0.99] text-white font-bold text-sm tracking-widest uppercase py-4 rounded-[4px] flex items-center justify-center gap-2 transition-colors cursor-pointer"
-              >
-                <span>Back to Home</span>
-              </button>
+              <div className="space-y-3 pt-2 landscape:pt-0">
+                <button
+                  onClick={() => handleExportCSV(lastCompletedSession || undefined)}
+                  className="w-full bg-[#141414] hover:bg-[#1C1C1C] border border-[#262626] text-[#F5F5F5] font-medium text-xs tracking-wider uppercase py-3.5 rounded-[4px] flex items-center justify-center gap-2 transition-colors"
+                >
+                  <Download className="w-4 h-4 text-[#FF4F00]" />
+                  <span>Export CSV</span>
+                </button>
+                <button
+                  onClick={() => {
+                    setSessionName('');
+                    setElapsedSeconds(0);
+                    setBreakDurationSeconds(0);
+                    setPauseCount(0);
+                    setCurrentScreen('home');
+                  }}
+                  className="w-full bg-[#FF4F00] hover:bg-[#E04600] active:scale-[0.99] text-white font-bold text-sm tracking-widest uppercase py-4 rounded-[4px] flex items-center justify-center gap-2 transition-colors cursor-pointer"
+                >
+                  <span>Back to Home</span>
+                </button>
+              </div>
             </div>
           </div>
         )}
@@ -999,8 +1121,8 @@ export default function App() {
              SCREEN 5: STATS SCREEN
         ========================================================== */}
         {currentScreen === 'stats' && (
-          <div className="flex-1 flex flex-col p-6 pb-20">
-            <header className="flex items-center justify-between h-12 border-b border-[#262626] pb-3 mb-6">
+          <div className="flex-1 flex flex-col p-6 landscape:p-4 pb-20 landscape:pb-4 overflow-y-auto">
+            <header className="flex items-center justify-between h-12 landscape:h-10 border-b border-[#262626] pb-3 landscape:pb-2 mb-6 landscape:mb-4">
               <div className="flex items-center gap-2">
                 <div className="w-2.5 h-2.5 bg-[#FF4F00]"></div>
                 <span className="font-bold text-lg tracking-tight text-[#F5F5F5] font-mono">Stats</span>
@@ -1014,56 +1136,60 @@ export default function App() {
               </button>
             </header>
 
-            {/* Totals Hero Card */}
-            <div className="bg-[#141414] border border-[#262626] p-5 rounded-[4px] mb-6">
-              <span className="block text-[11px] font-mono uppercase tracking-widest text-[#8A8A8A] mb-1">Today's Total Time</span>
-              <div className="font-mono text-4xl sm:text-5xl font-bold tracking-tight text-[#F5F5F5] mb-4">
-                {formatHoursMinutes(todaySeconds)}
-              </div>
-              <div className="flex items-center justify-between pt-3 border-t border-[#262626] text-xs">
-                <span className="font-mono text-[#8A8A8A] uppercase tracking-wider">All-Time Invested</span>
-                <span className="font-mono font-semibold text-[#FF4F00]">{formatHoursMinutes(allTimeSeconds)}</span>
-              </div>
-            </div>
-
-            {/* Session History List / Table */}
-            <div className="flex items-center justify-between mb-3">
-              <h2 className="text-xs font-mono uppercase tracking-widest text-[#8A8A8A]">Session History</h2>
-              <span className="text-[11px] font-mono text-[#525252]">{sessions.length} recorded</span>
-            </div>
-
-            <div className="flex-1 border border-[#262626] bg-[#141414] rounded-[4px] overflow-hidden flex flex-col">
-              <div className="grid grid-cols-12 gap-2 px-3 py-2.5 border-b border-[#262626] bg-[#0D0D0D] text-[10px] font-mono uppercase tracking-wider text-[#8A8A8A]">
-                <div className="col-span-4">Name</div>
-                <div className="col-span-3">Date</div>
-                <div className="col-span-3 text-right">Study / Break</div>
-                <div className="col-span-2 text-right">Attn</div>
+            <div className="landscape:grid landscape:grid-cols-12 landscape:gap-5 flex-1">
+              {/* Totals Hero Card */}
+              <div className="bg-[#141414] border border-[#262626] p-5 rounded-[4px] mb-6 landscape:mb-0 landscape:col-span-5 landscape:self-start">
+                <span className="block text-[11px] font-mono uppercase tracking-widest text-[#8A8A8A] mb-1">Today's Total Time</span>
+                <div className="font-mono text-4xl sm:text-5xl landscape:text-4xl font-bold tracking-tight text-[#F5F5F5] mb-4">
+                  {formatHoursMinutes(todaySeconds)}
+                </div>
+                <div className="flex items-center justify-between pt-3 border-t border-[#262626] text-xs">
+                  <span className="font-mono text-[#8A8A8A] uppercase tracking-wider">All-Time Invested</span>
+                  <span className="font-mono font-semibold text-[#FF4F00]">{formatHoursMinutes(allTimeSeconds)}</span>
+                </div>
               </div>
 
-              <div className="divide-y divide-[#262626] overflow-y-auto max-h-[300px]">
-                {sessions.length === 0 ? (
-                  <div className="p-8 text-center text-xs text-[#525252]">
-                    No study sessions recorded yet.
+              {/* Session History List / Table */}
+              <div className="landscape:col-span-7 flex flex-col">
+                <div className="flex items-center justify-between mb-3">
+                  <h2 className="text-xs font-mono uppercase tracking-widest text-[#8A8A8A]">Session History</h2>
+                  <span className="text-[11px] font-mono text-[#525252]">{sessions.length} recorded</span>
+                </div>
+
+                <div className="flex-1 border border-[#262626] bg-[#141414] rounded-[4px] overflow-hidden flex flex-col">
+                  <div className="grid grid-cols-12 gap-2 px-3 py-2.5 border-b border-[#262626] bg-[#0D0D0D] text-[10px] font-mono uppercase tracking-wider text-[#8A8A8A]">
+                    <div className="col-span-4">Name</div>
+                    <div className="col-span-3">Date</div>
+                    <div className="col-span-3 text-right">Study / Break</div>
+                    <div className="col-span-2 text-right">Attn</div>
                   </div>
-                ) : (
-                  sessions.map((s) => (
-                    <div key={s.id} className="grid grid-cols-12 gap-2 px-3 py-3 items-center text-xs hover:bg-[#1C1C1C] transition-colors">
-                      <div className="col-span-4 font-medium text-[#F5F5F5] truncate" title={s.name}>
-                        {s.name}
+
+                  <div className="divide-y divide-[#262626] overflow-y-auto max-h-[300px] landscape:max-h-[210px]">
+                    {sessions.length === 0 ? (
+                      <div className="p-8 text-center text-xs text-[#525252]">
+                        No study sessions recorded yet.
                       </div>
-                      <div className="col-span-3 text-[#8A8A8A] font-mono text-[10px]">
-                        {formatShortDate(s.date)}
-                      </div>
-                      <div className="col-span-3 text-right font-mono text-[#F5F5F5] text-[10px]">
-                        <div>{formatHoursMinutes(s.durationSeconds)}</div>
-                        <div className="text-[#FF4F00]">Brk: {Math.round(s.breakDurationSeconds / 60)}m</div>
-                      </div>
-                      <div className="col-span-2 text-right font-mono text-[#8A8A8A] text-[10px]">
-                        {s.attentionScore ?? 90}%
-                      </div>
-                    </div>
-                  ))
-                )}
+                    ) : (
+                      sessions.map((s) => (
+                        <div key={s.id} className="grid grid-cols-12 gap-2 px-3 py-3 items-center text-xs hover:bg-[#1C1C1C] transition-colors">
+                          <div className="col-span-4 font-medium text-[#F5F5F5] truncate" title={s.name}>
+                            {s.name}
+                          </div>
+                          <div className="col-span-3 text-[#8A8A8A] font-mono text-[10px]">
+                            {formatShortDate(s.date)}
+                          </div>
+                          <div className="col-span-3 text-right font-mono text-[#F5F5F5] text-[10px]">
+                            <div>{formatHoursMinutes(s.durationSeconds)}</div>
+                            <div className="text-[#FF4F00]">Brk: {Math.round(s.breakDurationSeconds / 60)}m</div>
+                          </div>
+                          <div className="col-span-2 text-right font-mono text-[#8A8A8A] text-[10px]">
+                            {s.attentionScore ?? 90}%
+                          </div>
+                        </div>
+                      ))
+                    )}
+                  </div>
+                </div>
               </div>
             </div>
           </div>
@@ -1073,8 +1199,8 @@ export default function App() {
              SCREEN 6: SETTINGS SCREEN
         ========================================================== */}
         {currentScreen === 'settings' && (
-          <div className="flex-1 flex flex-col p-6 pb-20">
-            <header className="flex items-center justify-between h-12 border-b border-[#262626] pb-3 mb-6">
+          <div className="flex-1 flex flex-col p-6 landscape:p-4 pb-20 landscape:pb-4 overflow-y-auto">
+            <header className="flex items-center justify-between h-12 landscape:h-10 border-b border-[#262626] pb-3 landscape:pb-2 mb-6 landscape:mb-4">
               <div className="flex items-center gap-3">
                 <button
                   onClick={() => setCurrentScreen('home')}
@@ -1087,7 +1213,7 @@ export default function App() {
               </div>
             </header>
 
-            <div className="space-y-6">
+            <div className="space-y-6 landscape:space-y-0 landscape:grid landscape:grid-cols-2 landscape:gap-4">
               <div className="bg-[#141414] border border-[#262626] p-5 rounded-[4px]">
                 <h3 className="text-xs font-mono uppercase tracking-widest text-[#8A8A8A] mb-2">Firebase Account</h3>
                 {user ? (
@@ -1145,7 +1271,7 @@ export default function App() {
                 </div>
               </div>
 
-              <div className="bg-[#141414] border border-[#262626] p-5 rounded-[4px]">
+              <div className="bg-[#141414] border border-[#262626] p-5 rounded-[4px] landscape:col-span-2">
                 <div className="flex items-center justify-between mb-2">
                   <h3 className="text-xs font-mono uppercase tracking-widest text-[#8A8A8A]">Display &amp; App</h3>
                   <span className={`text-[10px] font-mono flex items-center gap-1 ${isAwakeActive ? 'text-[#FF4F00]' : 'text-[#8A8A8A]'}`}>
@@ -1187,34 +1313,34 @@ export default function App() {
              BOTTOM NAVIGATION BAR (3 items: Timer, Stats, Settings)
         ========================================================== */}
         {currentScreen !== 'active' && currentScreen !== 'paused' && (
-          <nav className="h-16 bg-[#0D0D0D] border-t border-[#262626] grid grid-cols-3 shrink-0 z-30">
+          <nav className="h-16 landscape:h-12 bg-[#0D0D0D] border-t border-[#262626] grid grid-cols-3 shrink-0 z-30">
             <button
               onClick={() => setCurrentScreen('home')}
-              className={`flex flex-col items-center justify-center gap-1 transition-colors ${
+              className={`flex flex-col landscape:flex-row items-center justify-center gap-1 landscape:gap-2 transition-colors ${
                 currentScreen === 'home' ? 'text-[#FF4F00]' : 'text-[#8A8A8A] hover:text-[#F5F5F5]'
               }`}
             >
-              <Timer className="w-5 h-5 stroke-[1.75]" />
+              <Timer className="w-5 h-5 landscape:w-4 landscape:h-4 stroke-[1.75]" />
               <span className="text-[10px] font-mono uppercase tracking-wider">Timer</span>
             </button>
 
             <button
               onClick={() => setCurrentScreen('stats')}
-              className={`flex flex-col items-center justify-center gap-1 border-x border-[#262626] transition-colors ${
+              className={`flex flex-col landscape:flex-row items-center justify-center gap-1 landscape:gap-2 border-x border-[#262626] transition-colors ${
                 currentScreen === 'stats' ? 'text-[#FF4F00]' : 'text-[#8A8A8A] hover:text-[#F5F5F5]'
               }`}
             >
-              <BarChart3 className="w-5 h-5 stroke-[1.75]" />
+              <BarChart3 className="w-5 h-5 landscape:w-4 landscape:h-4 stroke-[1.75]" />
               <span className="text-[10px] font-mono uppercase tracking-wider">Stats</span>
             </button>
 
             <button
               onClick={() => setCurrentScreen('settings')}
-              className={`flex flex-col items-center justify-center gap-1 transition-colors ${
+              className={`flex flex-col landscape:flex-row items-center justify-center gap-1 landscape:gap-2 transition-colors ${
                 currentScreen === 'settings' ? 'text-[#FF4F00]' : 'text-[#8A8A8A] hover:text-[#F5F5F5]'
               }`}
             >
-              <Settings className="w-5 h-5 stroke-[1.75]" />
+              <Settings className="w-5 h-5 landscape:w-4 landscape:h-4 stroke-[1.75]" />
               <span className="text-[10px] font-mono uppercase tracking-wider">Settings</span>
             </button>
           </nav>
