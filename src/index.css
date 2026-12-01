@@ -1,1 +1,3 @@
 @import "tailwindcss";
+
+@custom-variant landscape (&:where([data-landscape="true"], [data-landscape="true"] *));

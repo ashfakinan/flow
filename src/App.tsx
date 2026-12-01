@@ -4,13 +4,14 @@
  */
 
 import React, { useState, useEffect, useRef } from 'react';
-import { Play, Pause, Square, Timer, BarChart3, Settings, Download, ArrowLeft, Video, SwitchCamera, LogIn, LogOut, Activity, Sun } from 'lucide-react';
+import { Play, Pause, Square, Timer, BarChart3, Settings, Download, ArrowLeft, Video, SwitchCamera, LogIn, LogOut, Activity, Sun, RotateCw } from 'lucide-react';
 import { FaceDetector, ObjectDetector, FilesetResolver } from '@mediapipe/tasks-vision';
 import { initializeApp } from 'firebase/app';
 import { getAuth, signInWithPopup, GoogleAuthProvider, signOut, onAuthStateChanged, User } from 'firebase/auth';
 import { getFirestore, collection, doc, setDoc, query, onSnapshot } from 'firebase/firestore';
 import firebaseConfig from '../firebase-applet-config.json';
 import { useWakeLock } from './hooks/useWakeLock';
+import { useOrientationMode, OrientationPreference } from './hooks/useOrientationMode';
 import { PWAInstallButton, OfflineIndicator } from './components/PWAInstallButton';
 
 // Initialize Firebase
@@ -85,6 +86,13 @@ export default function App() {
     }
   });
   const { isAwakeActive } = useWakeLock(keepScreenAwake);
+  const {
+    orientationPreference,
+    setOrientationPreference,
+    isLandscape,
+    isCssRotated90,
+    toggleLandscape,
+  } = useOrientationMode();
   const [attentionSamplesCount, setAttentionSamplesCount] = useState<number>(0);
   const [attentionHitsCount, setAttentionHitsCount] = useState<number>(0);
 
@@ -116,6 +124,9 @@ export default function App() {
 
   const pauseReasonRef = useRef(pauseReason);
   pauseReasonRef.current = pauseReason;
+
+  const isCssRotated90Ref = useRef(isCssRotated90);
+  isCssRotated90Ref.current = isCssRotated90;
 
   // Toast notification
   const [toastMessage, setToastMessage] = useState<string | null>(null);
@@ -449,12 +460,11 @@ export default function App() {
         }
         const avgBrightness = sampleCount > 0 ? lumaSum / sampleCount : 255;
 
-        let isPersonPresent = false;
-        if (avgBrightness >= 8) {
+        const detectOnCanvas = (sourceCanvas: HTMLCanvasElement): boolean => {
           let faceFound = false;
           if (faceDet) {
             try {
-              const faceResult = faceDet.detect(canvas);
+              const faceResult = faceDet.detect(sourceCanvas);
               faceFound = Boolean(faceResult.detections && faceResult.detections.length > 0);
             } catch {
               faceFound = false;
@@ -464,7 +474,7 @@ export default function App() {
           let personFound = false;
           if (!faceFound && objDet) {
             try {
-              const objResult = objDet.detect(canvas);
+              const objResult = objDet.detect(sourceCanvas);
               personFound = Boolean(
                 objResult.detections &&
                   objResult.detections.some((d) =>
@@ -478,7 +488,30 @@ export default function App() {
             }
           }
 
-          isPersonPresent = faceFound || personFound;
+          return faceFound || personFound;
+        };
+
+        let isPersonPresent = false;
+        if (avgBrightness >= 8) {
+          isPersonPresent = detectOnCanvas(canvas);
+
+          // If app is in 90-degree CSS-rotated landscape on a portrait-locked OS,
+          // re-check the camera frame rotated upright (-90deg) if upright check missed.
+          if (!isPersonPresent && isCssRotated90Ref.current) {
+            const rotW = targetH;
+            const rotH = targetW;
+            canvas.width = rotW;
+            canvas.height = rotH;
+            const rotCtx = canvas.getContext('2d', { willReadFrequently: true });
+            if (rotCtx) {
+              rotCtx.save();
+              rotCtx.translate(rotW / 2, rotH / 2);
+              rotCtx.rotate(-Math.PI / 2);
+              rotCtx.drawImage(video, -targetW / 2, -targetH / 2, targetW, targetH);
+              rotCtx.restore();
+              isPersonPresent = detectOnCanvas(canvas);
+            }
+          }
         }
 
         setFaceDetected(isPersonPresent);
@@ -681,14 +714,27 @@ export default function App() {
     : 95;
 
   return (
-    <div className="min-h-screen bg-[#0D0D0D] text-[#F5F5F5] flex justify-center selection:bg-[#FF4F00] selection:text-white font-sans antialiased">
+    <div
+      data-landscape={isLandscape ? 'true' : 'false'}
+      className={`${
+        isCssRotated90
+          ? 'fixed inset-0 bg-[#0D0D0D] overflow-hidden'
+          : 'min-h-dvh bg-[#0D0D0D] flex justify-center'
+      } text-[#F5F5F5] selection:bg-[#FF4F00] selection:text-white font-sans antialiased`}
+    >
       {/* Responsive Portrait + Landscape container shell */}
-      <div className="w-full max-w-md landscape:max-w-4xl bg-[#0D0D0D] border-x border-[#262626] flex flex-col min-h-screen relative">
+      <div
+        className={
+          isCssRotated90
+            ? 'fixed top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 rotate-90 w-[100dvh] h-[100vw] bg-[#0D0D0D] flex flex-col overflow-hidden'
+            : 'w-full max-w-md landscape:max-w-4xl bg-[#0D0D0D] border-x border-[#262626] flex flex-col min-h-dvh relative overflow-x-hidden'
+        }
+      >
         <OfflineIndicator />
         
         {/* Toast Notification Banner */}
         {toastMessage && (
-          <div className="fixed top-16 left-1/2 -translate-x-1/2 bg-[#141414] border border-[#FF4F00] text-[#F5F5F5] text-xs px-4 py-2 z-50 tracking-wide font-mono rounded-[4px]">
+          <div className="fixed top-16 left-1/2 -translate-x-1/2 bg-[#141414] border border-[#FF4F00] text-[#F5F5F5] text-xs px-4 py-2 z-50 tracking-wide font-mono rounded-[4px] whitespace-nowrap">
             {toastMessage}
           </div>
         )}
@@ -697,13 +743,30 @@ export default function App() {
              SCREEN 1: HOME SCREEN
         ========================================================== */}
         {currentScreen === 'home' && (
-          <div className="flex-1 flex flex-col justify-between p-6 landscape:p-4">
-            <header className="flex items-center justify-between h-12 landscape:h-10 border-b border-[#262626] pb-3 landscape:pb-2 mb-4 landscape:mb-3">
+          <div className="flex-1 min-h-0 flex flex-col justify-between p-6 landscape:p-4 overflow-y-auto">
+            <header className="flex items-center justify-between h-12 landscape:h-10 border-b border-[#262626] pb-3 landscape:pb-2 mb-4 landscape:mb-3 shrink-0">
               <div className="flex items-center gap-2">
                 <div className="w-2.5 h-2.5 bg-[#FF4F00]"></div>
                 <span className="font-bold text-lg tracking-tight text-[#F5F5F5] font-mono">Flow</span>
               </div>
-              <div className="flex items-center gap-2">
+              <div className="flex items-center gap-1.5 sm:gap-2">
+                <button
+                  onClick={() => {
+                    const nextLandscape = !isLandscape;
+                    toggleLandscape();
+                    showToast(nextLandscape ? 'Landscape Mode' : 'Portrait / Auto Mode');
+                  }}
+                  title={isLandscape ? 'Switch to Portrait / Auto' : 'Switch to Landscape Mode'}
+                  className={`flex items-center gap-1 text-[11px] px-2 py-1 rounded-[4px] font-mono border transition-colors cursor-pointer ${
+                    orientationPreference === 'landscape'
+                      ? 'bg-[#FF4F00] border-[#FF4F00] text-white'
+                      : 'bg-[#141414] border-[#262626] text-[#8A8A8A] hover:text-[#F5F5F5]'
+                  }`}
+                  aria-label="Toggle Landscape Mode"
+                >
+                  <RotateCw className="w-3.5 h-3.5" />
+                  <span className="hidden sm:inline">{isLandscape ? 'Wide' : 'Rotate'}</span>
+                </button>
                 <PWAInstallButton variant="compact" />
                 {user ? (
                   <button
@@ -734,7 +797,7 @@ export default function App() {
               </div>
             </header>
 
-            <div className="my-auto landscape:grid landscape:grid-cols-2 landscape:gap-6 landscape:items-start space-y-6 landscape:space-y-0">
+            <div className="my-auto landscape:grid landscape:grid-cols-2 landscape:gap-5 landscape:items-start space-y-6 landscape:space-y-0">
               <div className="space-y-4">
                 <div>
                   <div className="flex items-center justify-between mb-2">
@@ -774,7 +837,6 @@ export default function App() {
                     placeholder="e.g. Physics — Chapter 3"
                     maxLength={50}
                     className="w-full bg-[#141414] border border-[#262626] focus:border-[#FF4F00] focus:outline-none text-[#F5F5F5] px-4 py-3.5 landscape:py-2.5 text-sm rounded-[4px] transition-colors"
-                    autoFocus
                   />
                 </div>
 
@@ -835,22 +897,38 @@ export default function App() {
              SCREEN 2 & 3: ACTIVE TIMER & AUTO-PAUSED SCREEN
         ========================================================== */}
         {(currentScreen === 'active' || currentScreen === 'paused') && (
-          <div className="flex-1 flex flex-col justify-between p-6 landscape:p-4 relative">
-            <header className="flex items-center justify-between h-12 landscape:h-10 border-b border-[#262626] pb-3 landscape:pb-2">
-              <div className="text-xs text-[#8A8A8A] font-mono truncate max-w-[180px] landscape:max-w-[320px]">
+          <div className="flex-1 min-h-0 flex flex-col justify-between p-6 landscape:p-4 relative overflow-y-auto">
+            <header className="flex items-center justify-between h-12 landscape:h-10 border-b border-[#262626] pb-3 landscape:pb-2 shrink-0 gap-2">
+              <div className="text-xs text-[#8A8A8A] font-mono truncate max-w-[140px] sm:max-w-[260px] landscape:max-w-[280px]">
                 {sessionName || 'Untitled Session'}
               </div>
-              <div className="flex items-center gap-2">
+              <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+                <button
+                  onClick={() => {
+                    const nextLandscape = !isLandscape;
+                    toggleLandscape();
+                    showToast(nextLandscape ? 'Landscape Mode' : 'Portrait / Auto Mode');
+                  }}
+                  title={isLandscape ? 'Switch to Portrait / Auto' : 'Switch to Landscape Mode'}
+                  className={`p-1 rounded-[4px] border transition-colors cursor-pointer ${
+                    orientationPreference === 'landscape'
+                      ? 'bg-[#FF4F00] border-[#FF4F00] text-white'
+                      : 'bg-[#141414] border-[#262626] text-[#8A8A8A] hover:text-[#F5F5F5]'
+                  }`}
+                  aria-label="Toggle Landscape Mode"
+                >
+                  <RotateCw className="w-3.5 h-3.5" />
+                </button>
                 <span className="text-[10px] font-mono text-[#8A8A8A]">
                   Break: {formatHHMMSS(breakDurationSeconds)}
                 </span>
                 {currentScreen === 'active' ? (
-                  <div className="inline-flex items-center gap-2 px-2.5 py-1 bg-[#141414] border border-[#FF4F00] text-[11px] font-mono text-[#F5F5F5] rounded-[4px]">
+                  <div className="inline-flex items-center gap-1.5 px-2 py-1 bg-[#141414] border border-[#FF4F00] text-[11px] font-mono text-[#F5F5F5] rounded-[4px]">
                     <span className="w-1.5 h-1.5 rounded-full bg-[#FF4F00] animate-pulse"></span>
                     Studying ✅
                   </div>
                 ) : (
-                  <div className="inline-flex items-center gap-2 px-2.5 py-1 bg-[#141414] border border-[#262626] text-[11px] font-mono text-[#8A8A8A] rounded-[4px]">
+                  <div className="inline-flex items-center gap-1.5 px-2 py-1 bg-[#141414] border border-[#262626] text-[11px] font-mono text-[#8A8A8A] rounded-[4px]">
                     <span className="w-1.5 h-1.5 rounded-full bg-[#8A8A8A]"></span>
                     Away ⏸️
                   </div>
@@ -858,10 +936,10 @@ export default function App() {
               </div>
             </header>
 
-            <div className="flex-1 flex flex-col justify-between landscape:flex-row landscape:items-center landscape:gap-8 landscape:pr-36">
-              <div className="flex flex-col items-center justify-center my-auto landscape:items-start">
+            <div className="flex-1 min-h-0 flex flex-col justify-between landscape:flex-row landscape:items-stretch landscape:gap-4 landscape:pt-3">
+              <div className="flex flex-col items-center justify-center my-auto landscape:my-0 landscape:flex-1 landscape:items-start">
                 <div
-                  className={`font-mono text-6xl sm:text-7xl landscape:text-6xl font-bold tracking-tighter tabular-nums mb-3 landscape:mb-2 transition-opacity ${
+                  className={`font-mono text-6xl sm:text-7xl landscape:text-5xl md:landscape:text-6xl font-bold tracking-tighter tabular-nums mb-3 landscape:mb-2 transition-opacity ${
                     currentScreen === 'paused' ? 'text-[#525252] opacity-50' : 'text-[#F5F5F5]'
                   }`}
                 >
@@ -870,7 +948,7 @@ export default function App() {
 
                 {currentScreen === 'active' ? (
                   <div className="flex flex-col items-center landscape:items-start gap-1">
-                    <p className="text-xs text-[#8A8A8A] font-mono tracking-wider">
+                    <p className="text-xs text-[#8A8A8A] font-mono tracking-wider text-center landscape:text-left">
                       {aiError
                         ? 'AI Sensor Unavailable · Manual mode'
                         : !aiReady
@@ -888,7 +966,7 @@ export default function App() {
                     </div>
                   </div>
                 ) : (
-                  <p className="text-xs font-mono text-[#FF4F00] font-medium tracking-wider">
+                  <p className="text-xs font-mono text-[#FF4F00] font-medium tracking-wider text-center landscape:text-left">
                     {pauseReason === 'auto'
                       ? returnCountdown !== null
                         ? `Stay in camera: Resuming in ${returnCountdown}s...`
@@ -898,97 +976,99 @@ export default function App() {
                 )}
               </div>
 
-              {currentScreen === 'active' ? (
-                <div className="space-y-3 pb-8 landscape:pb-0 landscape:w-64 shrink-0">
-                  <div className="grid grid-cols-2 gap-3">
+              <div className="landscape:w-52 sm:landscape:w-64 shrink-0 flex flex-col justify-between landscape:items-end landscape:gap-2">
+                {currentScreen === 'active' ? (
+                  <div className="space-y-3 landscape:space-y-2 pb-8 landscape:pb-0 w-full">
+                    <div className="grid grid-cols-2 gap-3 landscape:gap-2">
+                      <button
+                        onClick={handlePauseToggle}
+                        className="bg-[#141414] hover:bg-[#1C1C1C] border border-[#262626] text-[#F5F5F5] font-medium text-xs tracking-wider uppercase py-3.5 landscape:py-2.5 rounded-[4px] flex items-center justify-center gap-2 transition-colors"
+                      >
+                        <Pause className="w-3.5 h-3.5" />
+                        <span>Pause</span>
+                      </button>
+                      <button
+                        onClick={handleStopSession}
+                        className="bg-[#141414] hover:bg-[#1C1C1C] border border-[#3A2222] hover:border-[#FF4F00] text-[#F5F5F5] font-medium text-xs tracking-wider uppercase py-3.5 landscape:py-2.5 rounded-[4px] flex items-center justify-center gap-2 transition-colors"
+                      >
+                        <Square className="w-3.5 h-3.5 text-[#FF4F00]" />
+                        <span>Stop</span>
+                      </button>
+                    </div>
+
+                    <div className="text-center landscape:text-right pt-2 landscape:pt-0">
+                      <button
+                        onClick={handleAutoPause}
+                        className="text-[11px] text-[#525252] hover:text-[#8A8A8A] underline underline-offset-4 transition-colors"
+                      >
+                        Simulate AI Desk Departure ({awayTimeout}s timeout)
+                      </button>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="space-y-3 landscape:space-y-2 pb-8 landscape:pb-0 w-full">
                     <button
                       onClick={handlePauseToggle}
-                      className="bg-[#141414] hover:bg-[#1C1C1C] border border-[#262626] text-[#F5F5F5] font-medium text-xs tracking-wider uppercase py-3.5 rounded-[4px] flex items-center justify-center gap-2 transition-colors"
+                      className="w-full bg-[#FF4F00] hover:bg-[#E04600] active:scale-[0.99] text-white font-bold text-sm landscape:text-xs tracking-widest uppercase py-4 landscape:py-3 rounded-[4px] flex items-center justify-center gap-2 transition-colors cursor-pointer"
                     >
-                      <Pause className="w-3.5 h-3.5" />
-                      <span>Pause</span>
+                      <Play className="w-4 h-4 fill-current" />
+                      <span>RESUME SESSION</span>
                     </button>
                     <button
                       onClick={handleStopSession}
-                      className="bg-[#141414] hover:bg-[#1C1C1C] border border-[#3A2222] hover:border-[#FF4F00] text-[#F5F5F5] font-medium text-xs tracking-wider uppercase py-3.5 rounded-[4px] flex items-center justify-center gap-2 transition-colors"
+                      className="w-full bg-[#141414] hover:bg-[#1C1C1C] border border-[#3A2222] text-[#F5F5F5] font-medium text-xs tracking-wider uppercase py-3.5 landscape:py-2.5 rounded-[4px] flex items-center justify-center gap-2 transition-colors"
                     >
                       <Square className="w-3.5 h-3.5 text-[#FF4F00]" />
-                      <span>Stop</span>
+                      <span>Stop Session</span>
                     </button>
                   </div>
+                )}
 
-                  <div className="text-center pt-2 landscape:pt-1">
-                    <button
-                      onClick={handleAutoPause}
-                      className="text-[11px] text-[#525252] hover:text-[#8A8A8A] underline underline-offset-4 transition-colors"
-                    >
-                      Simulate AI Desk Departure ({awayTimeout}s timeout)
-                    </button>
-                  </div>
-                </div>
-              ) : (
-                <div className="space-y-3 pb-8 landscape:pb-0 landscape:w-64 shrink-0">
-                  <button
-                    onClick={handlePauseToggle}
-                    className="w-full bg-[#FF4F00] hover:bg-[#E04600] active:scale-[0.99] text-white font-bold text-sm tracking-widest uppercase py-4 rounded-[4px] flex items-center justify-center gap-2 transition-colors cursor-pointer"
-                  >
-                    <Play className="w-4 h-4 fill-current" />
-                    <span>RESUME SESSION</span>
-                  </button>
-                  <button
-                    onClick={handleStopSession}
-                    className="w-full bg-[#141414] hover:bg-[#1C1C1C] border border-[#3A2222] text-[#F5F5F5] font-medium text-xs tracking-wider uppercase py-3.5 rounded-[4px] flex items-center justify-center gap-2 transition-colors"
-                  >
-                    <Square className="w-3.5 h-3.5 text-[#FF4F00]" />
-                    <span>Stop Session</span>
-                  </button>
-                </div>
-              )}
-            </div>
-
-            {/* Live Camera Feed Preview (Bottom-Right Corner) */}
-            <div
-              className={`absolute bottom-6 right-6 landscape:bottom-4 landscape:right-4 w-28 h-20 landscape:w-32 landscape:h-24 bg-[#141414] rounded-[4px] overflow-hidden flex flex-col justify-between z-20 transition-opacity ${
-                currentScreen === 'paused'
-                  ? 'border border-[#262626] opacity-80'
-                  : faceDetected
-                  ? 'border border-[#FF4F00]'
-                  : 'border border-[#525252]'
-              }`}
-            >
-              <button
-                onClick={toggleFacingMode}
-                title="Switch Camera (Front/Back)"
-                className="absolute top-1 right-1 bg-[#0D0D0D]/90 hover:bg-[#FF4F00] text-[#F5F5F5] p-1 rounded-[2px] border border-[#262626] transition-colors z-10 cursor-pointer"
-              >
-                <SwitchCamera className="w-3 h-3" />
-              </button>
-              <video
-                ref={videoRef}
-                autoPlay
-                playsInline
-                muted
-                className={`w-full h-full object-cover ${facingMode === 'user' ? 'scale-x-[-1]' : ''} ${cameraError ? 'hidden' : ''}`}
-              />
-              {cameraError && (
-                <div className="w-full h-full flex flex-col items-center justify-center p-1 text-center bg-[#141414]">
-                  <Video className="w-4 h-4 text-[#8A8A8A] mb-1" />
-                  <span className="text-[8px] font-mono text-[#8A8A8A]">NO CAMERA</span>
-                </div>
-              )}
-              <div className="absolute top-1 left-1 bg-[#0D0D0D]/85 px-1 py-0.5 rounded-[2px] text-[8px] font-mono flex items-center gap-1 border border-[#262626]">
-                <span
-                  className={`w-1 h-1 rounded-full ${
+                {/* Live Camera Feed Preview (Bottom-Right Corner) */}
+                <div
+                  className={`absolute bottom-6 right-6 landscape:relative landscape:bottom-auto landscape:right-auto landscape:self-end w-28 h-20 landscape:w-36 landscape:h-24 bg-[#141414] rounded-[4px] overflow-hidden flex flex-col justify-between z-20 transition-opacity shrink-0 ${
                     currentScreen === 'paused'
-                      ? 'bg-[#8A8A8A]'
+                      ? 'border border-[#262626] opacity-80'
                       : faceDetected
-                      ? 'bg-[#FF4F00]'
-                      : 'bg-[#525252]'
+                      ? 'border border-[#FF4F00]'
+                      : 'border border-[#525252]'
                   }`}
-                ></span>
-                <span className={currentScreen === 'paused' ? 'text-[#8A8A8A]' : 'text-[#F5F5F5]'}>
-                  {currentScreen === 'paused' ? (returnCountdown !== null ? `${returnCountdown}s` : 'AWAY') : faceDetected ? 'CAM' : 'SCAN'}
-                </span>
+                >
+                  <button
+                    onClick={toggleFacingMode}
+                    title="Switch Camera (Front/Back)"
+                    className="absolute top-1 right-1 bg-[#0D0D0D]/90 hover:bg-[#FF4F00] text-[#F5F5F5] p-1 rounded-[2px] border border-[#262626] transition-colors z-10 cursor-pointer"
+                  >
+                    <SwitchCamera className="w-3 h-3" />
+                  </button>
+                  <video
+                    ref={videoRef}
+                    autoPlay
+                    playsInline
+                    muted
+                    className={`w-full h-full object-cover ${facingMode === 'user' ? 'scale-x-[-1]' : ''} ${cameraError ? 'hidden' : ''}`}
+                  />
+                  {cameraError && (
+                    <div className="w-full h-full flex flex-col items-center justify-center p-1 text-center bg-[#141414]">
+                      <Video className="w-4 h-4 text-[#8A8A8A] mb-1" />
+                      <span className="text-[8px] font-mono text-[#8A8A8A]">NO CAMERA</span>
+                    </div>
+                  )}
+                  <div className="absolute top-1 left-1 bg-[#0D0D0D]/85 px-1 py-0.5 rounded-[2px] text-[8px] font-mono flex items-center gap-1 border border-[#262626]">
+                    <span
+                      className={`w-1 h-1 rounded-full ${
+                        currentScreen === 'paused'
+                          ? 'bg-[#8A8A8A]'
+                          : faceDetected
+                          ? 'bg-[#FF4F00]'
+                          : 'bg-[#525252]'
+                      }`}
+                    ></span>
+                    <span className={currentScreen === 'paused' ? 'text-[#8A8A8A]' : 'text-[#F5F5F5]'}>
+                      {currentScreen === 'paused' ? (returnCountdown !== null ? `${returnCountdown}s` : 'AWAY') : faceDetected ? 'CAM' : 'SCAN'}
+                    </span>
+                  </div>
+                </div>
               </div>
             </div>
           </div>
@@ -998,8 +1078,8 @@ export default function App() {
              SCREEN 4: SESSION END SCREEN
         ========================================================== */}
         {currentScreen === 'end' && (
-          <div className="flex-1 flex flex-col justify-between p-6 landscape:p-4">
-            <header className="flex items-center justify-between h-12 landscape:h-10 border-b border-[#262626] pb-3 landscape:pb-2 mb-4 landscape:mb-3">
+          <div className="flex-1 min-h-0 flex flex-col justify-between p-6 landscape:p-4 overflow-y-auto">
+            <header className="flex items-center justify-between h-12 landscape:h-10 border-b border-[#262626] pb-3 landscape:pb-2 mb-4 landscape:mb-3 shrink-0">
               <div className="flex items-center gap-2">
                 <div className="w-2.5 h-2.5 bg-[#FF4F00]"></div>
                 <span className="font-bold text-lg tracking-tight text-[#F5F5F5] font-mono">Flow</span>
@@ -1121,8 +1201,8 @@ export default function App() {
              SCREEN 5: STATS SCREEN
         ========================================================== */}
         {currentScreen === 'stats' && (
-          <div className="flex-1 flex flex-col p-6 landscape:p-4 pb-20 landscape:pb-4 overflow-y-auto">
-            <header className="flex items-center justify-between h-12 landscape:h-10 border-b border-[#262626] pb-3 landscape:pb-2 mb-6 landscape:mb-4">
+          <div className="flex-1 min-h-0 flex flex-col p-6 landscape:p-4 pb-20 landscape:pb-4 overflow-y-auto">
+            <header className="flex items-center justify-between h-12 landscape:h-10 border-b border-[#262626] pb-3 landscape:pb-2 mb-6 landscape:mb-4 shrink-0">
               <div className="flex items-center gap-2">
                 <div className="w-2.5 h-2.5 bg-[#FF4F00]"></div>
                 <span className="font-bold text-lg tracking-tight text-[#F5F5F5] font-mono">Stats</span>
@@ -1199,8 +1279,8 @@ export default function App() {
              SCREEN 6: SETTINGS SCREEN
         ========================================================== */}
         {currentScreen === 'settings' && (
-          <div className="flex-1 flex flex-col p-6 landscape:p-4 pb-20 landscape:pb-4 overflow-y-auto">
-            <header className="flex items-center justify-between h-12 landscape:h-10 border-b border-[#262626] pb-3 landscape:pb-2 mb-6 landscape:mb-4">
+          <div className="flex-1 min-h-0 flex flex-col p-6 landscape:p-4 pb-20 landscape:pb-4 overflow-y-auto">
+            <header className="flex items-center justify-between h-12 landscape:h-10 border-b border-[#262626] pb-3 landscape:pb-2 mb-6 landscape:mb-4 shrink-0">
               <div className="flex items-center gap-3">
                 <button
                   onClick={() => setCurrentScreen('home')}
@@ -1272,13 +1352,39 @@ export default function App() {
               </div>
 
               <div className="bg-[#141414] border border-[#262626] p-5 rounded-[4px] landscape:col-span-2">
-                <div className="flex items-center justify-between mb-2">
+                <div className="flex items-center justify-between mb-3">
                   <h3 className="text-xs font-mono uppercase tracking-widest text-[#8A8A8A]">Display &amp; App</h3>
                   <span className={`text-[10px] font-mono flex items-center gap-1 ${isAwakeActive ? 'text-[#FF4F00]' : 'text-[#8A8A8A]'}`}>
                     <Sun className="w-3 h-3" />
                     {isAwakeActive ? 'Wake Lock Active' : 'Standby'}
                   </span>
                 </div>
+
+                <div className="pb-4 mb-4 border-b border-[#262626]">
+                  <div className="text-sm font-medium text-[#F5F5F5] mb-1">Screen Orientation</div>
+                  <p className="text-xs text-[#8A8A8A] mb-3">
+                    Follows your device rotation automatically, or lock to Landscape / Portrait.
+                  </p>
+                  <div className="grid grid-cols-3 gap-2">
+                    {(['auto', 'landscape', 'portrait'] as OrientationPreference[]).map((mode) => (
+                      <button
+                        key={mode}
+                        onClick={() => {
+                          setOrientationPreference(mode);
+                          showToast(`Orientation: ${mode.toUpperCase()}`);
+                        }}
+                        className={`py-2.5 text-xs font-mono uppercase tracking-wider rounded-[4px] border transition-colors cursor-pointer ${
+                          orientationPreference === mode
+                            ? 'bg-[#FF4F00] border-[#FF4F00] text-white font-bold'
+                            : 'bg-[#0D0D0D] border-[#262626] text-[#8A8A8A] hover:text-[#F5F5F5]'
+                        }`}
+                      >
+                        {mode}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
                 <div className="flex items-center justify-between gap-4 py-1">
                   <div>
                     <div className="text-sm font-medium text-[#F5F5F5]">Keep Screen Awake</div>
