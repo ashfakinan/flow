@@ -4,7 +4,7 @@
  */
 
 import React, { useState, useEffect, useRef } from 'react';
-import { Play, Pause, Square, Timer, BarChart3, Settings, Download, ArrowLeft, Video, SwitchCamera, LogIn, LogOut, Activity, Sun, RotateCw } from 'lucide-react';
+import { Play, Pause, Square, Timer, BarChart3, Settings, Download, ArrowLeft, Video, SwitchCamera, LogIn, LogOut, Sun, RotateCw } from 'lucide-react';
 import { FaceDetector, ObjectDetector, FilesetResolver } from '@mediapipe/tasks-vision';
 import { initializeApp } from 'firebase/app';
 import { getAuth, signInWithPopup, GoogleAuthProvider, signOut, onAuthStateChanged, User } from 'firebase/auth';
@@ -27,7 +27,6 @@ interface StudySession {
   durationSeconds: number;
   breakDurationSeconds: number;
   pauses: number;
-  attentionScore?: number; // 0-100%
 }
 
 const STORAGE_KEY = 'flow_study_tracker_sessions_v4';
@@ -43,7 +42,6 @@ const DEFAULT_SESSIONS: StudySession[] = [
     durationSeconds: 3300,
     breakDurationSeconds: 180,
     pauses: 1,
-    attentionScore: 92,
   },
   {
     id: 'seed-2',
@@ -53,7 +51,6 @@ const DEFAULT_SESSIONS: StudySession[] = [
     durationSeconds: 5400,
     breakDurationSeconds: 300,
     pauses: 2,
-    attentionScore: 88,
   },
 ];
 
@@ -74,7 +71,7 @@ export default function App() {
   const [lastCompletedSession, setLastCompletedSession] = useState<StudySession | null>(null);
   
   // Settings & Adaptive Pomodoro State
-  const [awayTimeout, setAwayTimeout] = useState<number>(10); // 5, 10, or 30 seconds
+  const [awayTimeout, setAwayTimeout] = useState<number>(5); // 5, 10, or 30 seconds
   const [facingMode, setFacingMode] = useState<'user' | 'environment'>('user');
   const [pomodoroTarget, setPomodoroTarget] = useState<number>(45); // minutes target
   const [keepScreenAwake, setKeepScreenAwake] = useState<boolean>(() => {
@@ -93,15 +90,13 @@ export default function App() {
     isCssRotated90,
     toggleLandscape,
   } = useOrientationMode();
-  const [attentionSamplesCount, setAttentionSamplesCount] = useState<number>(0);
-  const [attentionHitsCount, setAttentionHitsCount] = useState<number>(0);
 
   // Camera & AI Presence State
   const [cameraActive, setCameraActive] = useState(false);
   const [cameraError, setCameraError] = useState(false);
   const [aiReady, setAiReady] = useState(false);
   const [aiError, setAiError] = useState(false);
-  const [faceDetected, setFaceDetected] = useState(true);
+  const [faceDetected, setFaceDetected] = useState(false);
   const [awayCountdown, setAwayCountdown] = useState<number | null>(null);
   const [returnCountdown, setReturnCountdown] = useState<number | null>(null);
   const [pauseReason, setPauseReason] = useState<'auto' | 'manual'>('auto');
@@ -115,6 +110,9 @@ export default function App() {
   const isDetectingRef = useRef<boolean>(false);
   const lastSeenAtRef = useRef<number>(Date.now());
   const returnStartAtRef = useRef<number | null>(null);
+  const isPresentConfirmedRef = useRef<boolean>(false);
+  const presentStreakRef = useRef<number>(0);
+  const awayStreakRef = useRef<number>(0);
 
   const currentScreenRef = useRef(currentScreen);
   currentScreenRef.current = currentScreen;
@@ -127,6 +125,18 @@ export default function App() {
 
   const isCssRotated90Ref = useRef(isCssRotated90);
   isCssRotated90Ref.current = isCssRotated90;
+
+  const faceDetectedRef = useRef(faceDetected);
+  faceDetectedRef.current = faceDetected;
+
+  const aiReadyRef = useRef(aiReady);
+  aiReadyRef.current = aiReady;
+
+  const cameraErrorRef = useRef(cameraError);
+  cameraErrorRef.current = cameraError;
+
+  const aiErrorRef = useRef(aiError);
+  aiErrorRef.current = aiError;
 
   // Toast notification
   const [toastMessage, setToastMessage] = useState<string | null>(null);
@@ -212,12 +222,16 @@ export default function App() {
     }, 2800);
   };
 
-  // Timer Tick (Active Session)
+  // Timer Tick (Active Session: only counts when user is confirmed in frame, or in manual fallback if camera/AI unavailable)
   useEffect(() => {
     let interval: number | null = null;
     if (currentScreen === 'active') {
       interval = window.setInterval(() => {
-        setElapsedSeconds((prev) => prev + 1);
+        const sensorOperational = !cameraErrorRef.current && !aiErrorRef.current;
+        const canCountTime = !sensorOperational || (aiReadyRef.current && faceDetectedRef.current);
+        if (canCountTime) {
+          setElapsedSeconds((prev) => prev + 1);
+        }
       }, 1000);
     }
     return () => {
@@ -243,6 +257,8 @@ export default function App() {
     if (currentScreen === 'active') {
       lastSeenAtRef.current = Date.now();
       returnStartAtRef.current = null;
+      presentStreakRef.current = 0;
+      awayStreakRef.current = 0;
       setAwayCountdown(null);
       setReturnCountdown(null);
     }
@@ -328,7 +344,7 @@ export default function App() {
             delegate: 'CPU',
           },
           runningMode: 'IMAGE',
-          minDetectionConfidence: 0.35,
+          minDetectionConfidence: 0.55,
         }),
         ObjectDetector.createFromOptions(vision, {
           baseOptions: {
@@ -337,7 +353,7 @@ export default function App() {
           },
           runningMode: 'IMAGE',
           categoryAllowlist: ['person'],
-          scoreThreshold: 0.38,
+          scoreThreshold: 0.62,
           maxResults: 3,
         }),
       ]);
@@ -416,6 +432,9 @@ export default function App() {
     }
     lastSeenAtRef.current = Date.now();
     returnStartAtRef.current = null;
+    presentStreakRef.current = 0;
+    awayStreakRef.current = 0;
+    isPresentConfirmedRef.current = false;
 
     detectionIntervalRef.current = window.setInterval(() => {
       if (isDetectingRef.current) return;
@@ -461,11 +480,20 @@ export default function App() {
         const avgBrightness = sampleCount > 0 ? lumaSum / sampleCount : 255;
 
         const detectOnCanvas = (sourceCanvas: HTMLCanvasElement): boolean => {
+          const canvasArea = sourceCanvas.width * sourceCanvas.height;
+
           let faceFound = false;
           if (faceDet) {
             try {
               const faceResult = faceDet.detect(sourceCanvas);
-              faceFound = Boolean(faceResult.detections && faceResult.detections.length > 0);
+              faceFound = Boolean(
+                faceResult.detections?.some((d) => {
+                  const score = d.categories?.[0]?.score ?? 0.55;
+                  const w = d.boundingBox?.width ?? 0;
+                  const h = d.boundingBox?.height ?? 0;
+                  return score >= 0.55 && w >= 20 && h >= 20;
+                })
+              );
             } catch {
               faceFound = false;
             }
@@ -476,12 +504,16 @@ export default function App() {
             try {
               const objResult = objDet.detect(sourceCanvas);
               personFound = Boolean(
-                objResult.detections &&
-                  objResult.detections.some((d) =>
-                    d.categories?.some(
-                      (c) => c.categoryName === 'person' && (c.score ?? 0) >= 0.38
-                    )
-                  )
+                objResult.detections?.some((d) => {
+                  const hasPerson = d.categories?.some(
+                    (c) => c.categoryName === 'person' && (c.score ?? 0) >= 0.62
+                  );
+                  if (!hasPerson) return false;
+                  const w = d.boundingBox?.width ?? 0;
+                  const h = d.boundingBox?.height ?? 0;
+                  const areaRatio = canvasArea > 0 ? (w * h) / canvasArea : 0;
+                  return w >= 45 && h >= 45 && areaRatio >= 0.06;
+                })
               );
             } catch {
               personFound = false;
@@ -491,13 +523,13 @@ export default function App() {
           return faceFound || personFound;
         };
 
-        let isPersonPresent = false;
+        let isFramePersonPresent = false;
         if (avgBrightness >= 8) {
-          isPersonPresent = detectOnCanvas(canvas);
+          isFramePersonPresent = detectOnCanvas(canvas);
 
           // If app is in 90-degree CSS-rotated landscape on a portrait-locked OS,
           // re-check the camera frame rotated upright (-90deg) if upright check missed.
-          if (!isPersonPresent && isCssRotated90Ref.current) {
+          if (!isFramePersonPresent && isCssRotated90Ref.current) {
             const rotW = targetH;
             const rotH = targetW;
             canvas.width = rotW;
@@ -509,32 +541,60 @@ export default function App() {
               rotCtx.rotate(-Math.PI / 2);
               rotCtx.drawImage(video, -targetW / 2, -targetH / 2, targetW, targetH);
               rotCtx.restore();
-              isPersonPresent = detectOnCanvas(canvas);
+              isFramePersonPresent = detectOnCanvas(canvas);
             }
           }
         }
 
-        setFaceDetected(isPersonPresent);
+        // Hysteresis so single-frame motion blur or empty-room movement never resets away timer
+        if (isFramePersonPresent) {
+          presentStreakRef.current += 1;
+          awayStreakRef.current = 0;
+        } else {
+          awayStreakRef.current += 1;
+          presentStreakRef.current = 0;
+        }
 
         if (screen === 'active') {
-          setAttentionSamplesCount((prev) => prev + 1);
-          if (isPersonPresent) {
-            lastSeenAtRef.current = Date.now();
-            setAwayCountdown(null);
-            setAttentionHitsCount((prev) => prev + 1);
+          if (isPresentConfirmedRef.current) {
+            if (isFramePersonPresent) {
+              lastSeenAtRef.current = Date.now();
+              setAwayCountdown(null);
+            } else if (awayStreakRef.current >= 2) {
+              // 2 consecutive missed frames (~1.4s): mark away & freeze study timer immediately
+              isPresentConfirmedRef.current = false;
+              setFaceDetected(false);
+            }
           } else {
+            // Require 2 consecutive valid frames when away so stray movement doesn't cancel countdown
+            if (presentStreakRef.current >= 2) {
+              isPresentConfirmedRef.current = true;
+              setFaceDetected(true);
+              lastSeenAtRef.current = Date.now();
+              setAwayCountdown(null);
+            } else {
+              setFaceDetected(false);
+            }
+          }
+
+          if (!isPresentConfirmedRef.current) {
             const elapsedAwayMs = Date.now() - lastSeenAtRef.current;
             const timeoutMs = awayTimeoutRef.current * 1000;
             const remainingSec = Math.max(0, Math.ceil((timeoutMs - elapsedAwayMs) / 1000));
-            setAwayCountdown(elapsedAwayMs >= 1000 ? remainingSec : null);
+            setAwayCountdown(elapsedAwayMs >= 1400 ? remainingSec : null);
 
             if (elapsedAwayMs >= timeoutMs) {
               handleAutoPause();
             }
           }
         } else if (screen === 'paused') {
+          // Only show CAM/presence if confirmed for 2 frames (prevents flickering on movement)
+          const confirmedInPause = presentStreakRef.current >= 2;
+          isPresentConfirmedRef.current = confirmedInPause;
+          setFaceDetected(confirmedInPause);
+
           if (pauseReasonRef.current === 'auto') {
-            if (isPersonPresent) {
+            if (confirmedInPause) {
               if (returnStartAtRef.current === null) {
                 returnStartAtRef.current = Date.now();
               }
@@ -548,6 +608,7 @@ export default function App() {
                 setReturnCountdown(null);
                 lastSeenAtRef.current = Date.now();
                 setAwayCountdown(null);
+                isPresentConfirmedRef.current = true;
                 setCurrentScreen('active');
                 showToast('AI Sensor: 5s presence confirmed. Resumed.');
               }
@@ -562,13 +623,17 @@ export default function App() {
       } finally {
         isDetectingRef.current = false;
       }
-    }, 800);
+    }, 700);
   };
 
   const handleAutoPause = () => {
     setPauseReason('auto');
     setAwayCountdown(null);
     returnStartAtRef.current = null;
+    presentStreakRef.current = 0;
+    awayStreakRef.current = 0;
+    isPresentConfirmedRef.current = false;
+    setFaceDetected(false);
     setReturnCountdown(null);
     setPauseCount((prev) => prev + 1);
     setCurrentScreen('paused');
@@ -584,9 +649,10 @@ export default function App() {
     setPauseReason('auto');
     setAwayCountdown(null);
     setReturnCountdown(null);
-    setFaceDetected(true);
-    setAttentionSamplesCount(0);
-    setAttentionHitsCount(0);
+    setFaceDetected(false);
+    isPresentConfirmedRef.current = false;
+    presentStreakRef.current = 0;
+    awayStreakRef.current = 0;
     lastSeenAtRef.current = Date.now();
     returnStartAtRef.current = null;
     setCurrentScreen('active');
@@ -598,11 +664,16 @@ export default function App() {
       setAwayCountdown(null);
       setReturnCountdown(null);
       returnStartAtRef.current = null;
+      presentStreakRef.current = 0;
+      awayStreakRef.current = 0;
+      isPresentConfirmedRef.current = false;
       setPauseCount((prev) => prev + 1);
       setCurrentScreen('paused');
     } else if (currentScreen === 'paused') {
       lastSeenAtRef.current = Date.now();
       returnStartAtRef.current = null;
+      presentStreakRef.current = 0;
+      awayStreakRef.current = 0;
       setAwayCountdown(null);
       setReturnCountdown(null);
       setCurrentScreen('active');
@@ -610,10 +681,6 @@ export default function App() {
   };
 
   const handleStopSession = () => {
-    const finalAttention = attentionSamplesCount > 0 
-      ? Math.round((attentionHitsCount / attentionSamplesCount) * 100) 
-      : 95;
-
     const newSession: StudySession = {
       id: 'sess-' + Date.now(),
       userId: user ? user.uid : 'local',
@@ -622,7 +689,6 @@ export default function App() {
       durationSeconds: elapsedSeconds,
       breakDurationSeconds: breakDurationSeconds,
       pauses: pauseCount,
-      attentionScore: Math.min(100, Math.max(40, finalAttention)),
     };
 
     setLastCompletedSession(newSession);
@@ -657,13 +723,12 @@ export default function App() {
       return;
     }
 
-    const headers = ['Session Name', 'Date', 'Duration (HH:MM:SS)', 'Break (HH:MM:SS)', 'Attention Score', 'Pause Count'];
+    const headers = ['Session Name', 'Date', 'Duration (HH:MM:SS)', 'Break (HH:MM:SS)', 'Pause Count'];
     const rows = list.map((s) => [
       `"${s.name.replace(/"/g, '""')}"`,
       s.date,
       formatHHMMSS(s.durationSeconds),
       formatHHMMSS(s.breakDurationSeconds),
-      `${s.attentionScore ?? 90}%`,
       s.pauses,
     ]);
 
@@ -707,11 +772,6 @@ export default function App() {
     .filter((s) => s.date === todayISO)
     .reduce((acc, s) => acc + s.durationSeconds, 0);
   const allTimeSeconds = sessions.reduce((acc, s) => acc + s.durationSeconds, 0);
-
-  // Computed live attention score
-  const liveAttention = attentionSamplesCount > 0 
-    ? Math.round((attentionHitsCount / attentionSamplesCount) * 100) 
-    : 95;
 
   return (
     <div
@@ -940,31 +1000,28 @@ export default function App() {
               <div className="flex flex-col items-center justify-center my-auto landscape:my-0 landscape:flex-1 landscape:items-start">
                 <div
                   className={`font-mono text-6xl sm:text-7xl landscape:text-5xl md:landscape:text-6xl font-bold tracking-tighter tabular-nums mb-3 landscape:mb-2 transition-opacity ${
-                    currentScreen === 'paused' ? 'text-[#525252] opacity-50' : 'text-[#F5F5F5]'
+                    currentScreen === 'paused'
+                      ? 'text-[#525252] opacity-50'
+                      : aiReady && !cameraError && !aiError && !faceDetected
+                      ? 'text-[#8A8A8A]'
+                      : 'text-[#F5F5F5]'
                   }`}
                 >
                   {formatHHMMSS(elapsedSeconds)}
                 </div>
 
                 {currentScreen === 'active' ? (
-                  <div className="flex flex-col items-center landscape:items-start gap-1">
-                    <p className="text-xs text-[#8A8A8A] font-mono tracking-wider text-center landscape:text-left">
-                      {aiError
-                        ? 'AI Sensor Unavailable · Manual mode'
-                        : !aiReady
-                        ? 'Initializing AI Presence Sensor...'
-                        : awayCountdown !== null
-                        ? `No person detected · Pausing in ${awayCountdown}s`
-                        : faceDetected
-                        ? 'Studying Detected · Monitoring Active'
-                        : 'Scanning for presence...'}
-                    </p>
-                    {/* Feature 2: Gaze & Attention Score Indicator */}
-                    <div className="flex items-center gap-2 text-[11px] font-mono text-[#F5F5F5] bg-[#141414] px-2.5 py-1 border border-[#262626] rounded-[4px] mt-1">
-                      <Activity className="w-3.5 h-3.5 text-[#FF4F00]" />
-                      <span>Attention: {Math.min(100, Math.max(50, liveAttention))}%</span>
-                    </div>
-                  </div>
+                  <p className="text-xs text-[#8A8A8A] font-mono tracking-wider text-center landscape:text-left">
+                    {cameraError || aiError
+                      ? 'Camera Unavailable · Manual mode'
+                      : !aiReady
+                      ? 'Initializing AI Presence Sensor...'
+                      : faceDetected
+                      ? 'Presence Confirmed · Timer Running'
+                      : awayCountdown !== null
+                      ? `Not detected · Stopping in ${awayCountdown}s`
+                      : 'Checking camera for presence...'}
+                  </p>
                 ) : (
                   <p className="text-xs font-mono text-[#FF4F00] font-medium tracking-wider text-center landscape:text-left">
                     {pauseReason === 'auto'
@@ -1117,13 +1174,7 @@ export default function App() {
                     </div>
                   </div>
 
-                  <div className="grid grid-cols-3 gap-2 border-b border-[#262626] pb-3">
-                    <div>
-                      <span className="block text-[10px] font-mono uppercase tracking-wider text-[#8A8A8A] mb-1">Attention</span>
-                      <p className="font-mono text-sm font-semibold text-[#F5F5F5]">
-                        {lastCompletedSession?.attentionScore ?? 92}%
-                      </p>
-                    </div>
+                  <div className="grid grid-cols-2 gap-4 border-b border-[#262626] pb-3">
                     <div>
                       <span className="block text-[10px] font-mono uppercase tracking-wider text-[#8A8A8A] mb-1">Date</span>
                       <p className="text-xs font-mono text-[#F5F5F5]">
@@ -1238,10 +1289,9 @@ export default function App() {
 
                 <div className="flex-1 border border-[#262626] bg-[#141414] rounded-[4px] overflow-hidden flex flex-col">
                   <div className="grid grid-cols-12 gap-2 px-3 py-2.5 border-b border-[#262626] bg-[#0D0D0D] text-[10px] font-mono uppercase tracking-wider text-[#8A8A8A]">
-                    <div className="col-span-4">Name</div>
+                    <div className="col-span-5">Name</div>
                     <div className="col-span-3">Date</div>
-                    <div className="col-span-3 text-right">Study / Break</div>
-                    <div className="col-span-2 text-right">Attn</div>
+                    <div className="col-span-4 text-right">Study / Break</div>
                   </div>
 
                   <div className="divide-y divide-[#262626] overflow-y-auto max-h-[300px] landscape:max-h-[210px]">
@@ -1252,18 +1302,15 @@ export default function App() {
                     ) : (
                       sessions.map((s) => (
                         <div key={s.id} className="grid grid-cols-12 gap-2 px-3 py-3 items-center text-xs hover:bg-[#1C1C1C] transition-colors">
-                          <div className="col-span-4 font-medium text-[#F5F5F5] truncate" title={s.name}>
+                          <div className="col-span-5 font-medium text-[#F5F5F5] truncate" title={s.name}>
                             {s.name}
                           </div>
                           <div className="col-span-3 text-[#8A8A8A] font-mono text-[10px]">
                             {formatShortDate(s.date)}
                           </div>
-                          <div className="col-span-3 text-right font-mono text-[#F5F5F5] text-[10px]">
+                          <div className="col-span-4 text-right font-mono text-[#F5F5F5] text-[10px]">
                             <div>{formatHoursMinutes(s.durationSeconds)}</div>
                             <div className="text-[#FF4F00]">Brk: {Math.round(s.breakDurationSeconds / 60)}m</div>
-                          </div>
-                          <div className="col-span-2 text-right font-mono text-[#8A8A8A] text-[10px]">
-                            {s.attentionScore ?? 90}%
                           </div>
                         </div>
                       ))
